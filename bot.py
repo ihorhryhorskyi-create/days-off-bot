@@ -20,6 +20,10 @@ if not TOKEN:
     raise ValueError("BOT_TOKEN не знайдено")
 
 
+# Список працівників
+employees = []
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
@@ -29,16 +33,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Доступні команди:\n"
         "/start — запустити бота\n"
         "/help — допомога\n"
-        "/today — сьогоднішня дата"
+        "/today — сьогоднішня дата\n"
+        "/add Ім'я — додати працівника\n"
+        "/people — список працівників"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Команди бота:\n\n"
-        "/start — головне меню\n"
-        "/help — список команд\n"
-        "/today — показати сьогоднішню дату"
+        "/start — запуск бота\n"
+        "/help — допомога\n"
+        "/today — сьогоднішня дата\n"
+        "/add Ім'я — додати працівника\n"
+        "/people — список працівників"
     )
 
 
@@ -50,12 +58,53 @@ async def today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def add_employee(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text(
+            "Напиши ім'я після команди.\n\n"
+            "Наприклад:\n"
+            "/add Іван"
+        )
+        return
+
+    name = " ".join(context.args)
+
+    if name in employees:
+        await update.message.reply_text(
+            f"{name} вже є у списку."
+        )
+        return
+
+    employees.append(name)
+
+    await update.message.reply_text(
+        f"Працівника {name} додано."
+    )
+
+
+async def people(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not employees:
+        await update.message.reply_text(
+            "Список працівників поки порожній."
+        )
+        return
+
+    text = "Працівники команди:\n\n"
+
+    for number, name in enumerate(employees, start=1):
+        text += f"{number}. {name}\n"
+
+    await update.message.reply_text(text)
+
+
 def main():
     application = Application.builder().token(TOKEN).build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("today", today))
+    application.add_handler(CommandHandler("add", add_employee))
+    application.add_handler(CommandHandler("people", people))
 
     print("Бот запущений...")
 
