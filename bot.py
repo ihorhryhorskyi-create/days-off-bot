@@ -483,69 +483,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # КАЛЕНДАР
 # ============================================================
 
-def calendar_day_status(d, admin_mode=False):
-    """
-    Визначає статус дати в календарі.
-
-    ⚪ недоступна:
-      - будь-яка минула дата;
-      - сьогодні;
-      - 1-е число місяця;
-      - останнє число місяця;
-      - для працівника дата не з поточного місяця.
-
-    Для доступних дат:
-      🟢 0/4
-      🟡 1/4
-      🟠 2/4
-      🔴 3/4
-      ⚪ 4/4
-    """
-    current = today()
-
-    # Минулі дати та сьогодні — завжди недоступні.
-    if d <= current:
-        return "gray"
-
-    # Перше та останнє число КОЖНОГО місяця — завжди недоступні.
-    first, last = month_bounds(d)
-    if d == first or d == last:
-        return "gray"
-
-    # Працівник може самостійно бронювати тільки поточний місяць.
-    if not admin_mode and (d.year != current.year or d.month != current.month):
-        return "gray"
-
-    count = len(get_off_users(d))
-
-    if count >= MAX_OFF_PER_DAY:
-        return "gray"
-    if count == 3:
-        return "red"
-    if count == 2:
-        return "orange"
-    if count == 1:
-        return "yellow"
-    return "green"
-
-
-def calendar_button_text(d, admin_mode=False):
-    icons = {
-        "green": "🟢",
-        "yellow": "🟡",
-        "orange": "🟠",
-        "red": "🔴",
-        "gray": "⚪",
-    }
-
-    status = calendar_day_status(d, admin_mode)
-
-    # ВАЖЛИВО: номер дня ПЕРЕД кружечком.
-    # Не використовуємо "...", щоб Telegram не стискав сітку.
-    return f"{d.day} {icons[status]}"
-
-
-def calendar_keyboard(year, month, admin_mode=False):
+def calendar_keyboard(year, month):
     current = today()
 
     keyboard = [[
@@ -565,7 +503,10 @@ def calendar_keyboard(year, month, admin_mode=False):
         InlineKeyboardButton("Нд", callback_data="noop"),
     ])
 
-    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
+    for week in calendar.Calendar(
+        firstweekday=0
+    ).monthdayscalendar(year, month):
+
         row = []
 
         for number in week:
@@ -579,34 +520,58 @@ def calendar_keyboard(year, month, admin_mode=False):
                 continue
 
             d = date(year, month, number)
-            status = calendar_day_status(d, admin_mode)
+            off = len(get_off_users(d))
+            waiting = len(get_pending_users(d))
 
-            # Усі дати показуємо нормально: число + кружечок.
-            # Сірі дати залишаються видимими, але неклікабельними.
-            callback_data = (
-                "noop"
-                if status == "gray"
-                else f"day:{year}:{month}:{number}"
-            )
+            if off >= 4:
+                icon = "🔴"
+            elif off > 0:
+                icon = "🟠"
+            elif waiting > 0:
+                icon = "🟡"
+            else:
+                icon = "🟢"
+
+            if (
+                year == current.year
+                and month == current.month
+                and (
+                    d <= current
+                    or d.day == 1
+                    or d == month_bounds(current)[1]
+                )
+            ):
+                icon = "⚪"
 
             row.append(
                 InlineKeyboardButton(
-                    calendar_button_text(d, admin_mode),
-                    callback_data=callback_data,
+                    f"{icon}{number}",
+                    callback_data=(
+                        f"day:{year}:{month}:{number}"
+                    ),
                 )
             )
 
         keyboard.append(row)
 
-    previous_month = date(year, month, 1) - timedelta(days=1)
-    next_month = date(
-        year, month, calendar.monthrange(year, month)[1]
-    ) + timedelta(days=1)
+    prev_month = month - 1
+    prev_year = year
+
+    if prev_month == 0:
+        prev_month = 12
+        prev_year -= 1
+
+    next_month = month + 1
+    next_year = year
+
+    if next_month == 13:
+        next_month = 1
+        next_year += 1
 
     keyboard.append([
         InlineKeyboardButton(
             "◀️",
-            callback_data=f"month:{previous_month.year}:{previous_month.month}",
+            callback_data=f"month:{prev_year}:{prev_month}",
         ),
         InlineKeyboardButton(
             "📍 Поточний",
@@ -614,7 +579,7 @@ def calendar_keyboard(year, month, admin_mode=False):
         ),
         InlineKeyboardButton(
             "▶️",
-            callback_data=f"month:{next_month.year}:{next_month.month}",
+            callback_data=f"month:{next_year}:{next_month}",
         ),
     ])
 
@@ -638,17 +603,16 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = today()
 
     await update.message.reply_text(
-        "📅 КАЛЕНДАР ВИХІДНИХ\n\n"
-        "🟢 — 0/4\n"
-        "🟡 — 1/4\n"
-        "🟠 — 2/4\n"
-        "🔴 — 3/4\n"
-        "⚪ — 4/4 або дата недоступна\n\n"
-        "⚪ Минулі дати, сьогодні, 1-е та останнє число місяця недоступні.",
+        "📅 КАЛЕНДАР\n\n"
+        "🟢 — немає вихідних\n"
+        "🟠 — є вихідні\n"
+        "🟡 — є заявки\n"
+        "🔴 — 4/4 місця\n"
+        "⚪ — дата недоступна\n\n"
+        "Натисни на дату, щоб побачити деталі.",
         reply_markup=calendar_keyboard(
             d.year,
             d.month,
-            is_admin(update),
         ),
     )
 
@@ -679,7 +643,6 @@ async def calendar_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=calendar_keyboard(
                 int(y),
                 int(m),
-                is_admin_query(query),
             )
         )
         return
@@ -814,6 +777,7 @@ async def show_day(query, d, username, admin):
         text,
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
+
 
 
 # ============================================================
