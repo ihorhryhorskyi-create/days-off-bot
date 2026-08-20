@@ -466,17 +466,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================
 
 def calendar_keyboard(year, month):
-    """
-    Календар:
-    - число завжди показується повністю;
-    - статусний кружечок стоїть ПІСЛЯ числа;
-    - минулі дати поточного місяця сірі;
-    - сьогодні сіра;
-    - 1-й та останній день КОЖНОГО показаного місяця недоступні;
-    - порожні клітинки не клікабельні.
-    """
     current = today()
-    first_day, last_day = month_bounds(date(year, month, 1))
 
     keyboard = [[
         InlineKeyboardButton(
@@ -495,9 +485,10 @@ def calendar_keyboard(year, month):
         InlineKeyboardButton("Нд", callback_data="noop"),
     ])
 
-    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(
-        year, month
-    ):
+    for week in calendar.Calendar(
+        firstweekday=0
+    ).monthdayscalendar(year, month):
+
         row = []
 
         for number in week:
@@ -512,38 +503,33 @@ def calendar_keyboard(year, month):
 
             d = date(year, month, number)
             off = len(get_off_users(d))
+            waiting = len(get_pending_users(d))
 
-            # Доступність саме для календаря.
-            # 1-й та останній день місяця завжди недоступні.
-            unavailable = (
-                d.day == 1
-                or d == last_day
-                or (year == current.year and month == current.month and d <= current)
-            )
-
-            if unavailable:
-                icon = "⚪"
-            elif off >= MAX_OFF_PER_DAY:
+            if off >= 4:
                 icon = "🔴"
-            elif off == 3:
-                icon = "🔴"
-            elif off == 2:
+            elif off > 0:
                 icon = "🟠"
-            elif off == 1:
+            elif waiting > 0:
                 icon = "🟡"
             else:
                 icon = "🟢"
 
-            # Число ПЕРЕД кружечком. Так Telegram не обрізає число.
-            button_text = f"{number} {icon}"
+            if (
+                year == current.year
+                and month == current.month
+                and (
+                    d <= current
+                    or d.day == 1
+                    or d == month_bounds(current)[1]
+                )
+            ):
+                icon = "⚪"
 
             row.append(
                 InlineKeyboardButton(
-                    button_text,
+                    f"{icon}{number}",
                     callback_data=(
-                        "noop"
-                        if unavailable
-                        else f"day:{year}:{month}:{number}"
+                        f"day:{year}:{month}:{number}"
                     ),
                 )
             )
@@ -552,12 +538,14 @@ def calendar_keyboard(year, month):
 
     prev_month = month - 1
     prev_year = year
+
     if prev_month == 0:
         prev_month = 12
         prev_year -= 1
 
     next_month = month + 1
     next_year = year
+
     if next_month == 13:
         next_month = 1
         next_year += 1
@@ -597,13 +585,12 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = today()
 
     await update.message.reply_text(
-        "📅 КАЛЕНДАР ВИХІДНИХ\n\n"
-        "🟢 — 0/4, всі місця вільні\n"
-        "🟡 — 1/4, зайняте 1 місце\n"
-        "🟠 — 2/4, зайнято 2 місця\n"
-        "🔴 — 3/4 або 4/4\n"
-        "⚪ — недоступна дата\n\n"
-        "⚪ Минулі дати, сьогодні, 1-е та останнє число місяця недоступні.\n\n"
+        "📅 КАЛЕНДАР\n\n"
+        "🟢 — немає вихідних\n"
+        "🟠 — є вихідні\n"
+        "🟡 — є заявки\n"
+        "🔴 — 4/4 місця\n"
+        "⚪ — дата недоступна\n\n"
         "Натисни на дату, щоб побачити деталі.",
         reply_markup=calendar_keyboard(
             d.year,
@@ -1057,14 +1044,6 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def cancel_employee_day(username, d):
-    """
-    Скасування працівником повертає одне денне бронювання.
-    Завдяки цьому, якщо працівник скасував свій вихідний,
-    він одразу може забронювати інший.
-
-    Для pending-заявки також повертаємо ліміт, якщо він був
-    витрачений на цю заявку в майбутньому.
-    """
     key = date_key(d)
     changed = False
 
@@ -1085,23 +1064,6 @@ def cancel_employee_day(username, d):
         changed = True
 
     if changed:
-        # daily_bookings рахує використані працівником бронювання
-        # за сьогодні. Після скасування повертаємо одне бронювання.
-        today_key = date_key(today())
-        user_bookings = daily_bookings.get(today_key, {})
-
-        if username in user_bookings:
-            user_bookings[username] = max(
-                0,
-                int(user_bookings[username]) - 1,
-            )
-
-            if user_bookings[username] == 0:
-                user_bookings.pop(username, None)
-
-            if not user_bookings:
-                daily_bookings.pop(today_key, None)
-
         save_data()
 
     return changed
