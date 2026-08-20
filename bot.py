@@ -5,7 +5,11 @@ import calendar
 from datetime import datetime, date, timedelta, time
 from zoneinfo import ZoneInfo
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -13,27 +17,29 @@ from telegram.ext import (
     ContextTypes,
 )
 
+
 # ============================================================
 # НАЛАШТУВАННЯ
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
+
+# Твій Telegram ID адміністратора
 ADMIN_ID = 1050723278
 
 TIMEZONE = ZoneInfo("Europe/Kyiv")
 DATA_FILE = "data.json"
 
-# Максимум працівників з вихідним в одну дату.
+# Максимум працівників з вихідним в один день
 MAX_OFF_PER_DAY = 4
 
-# Перші 2 місця бронюються працівником автоматично.
+# Перші 2 місця працівник може бронювати без дозволу
 AUTO_OFF_PER_DAY = 2
 
-# Максимум звичайних вихідних у працівника.
+# Максимум звичайних вихідних у працівника
 MAX_EMPLOYEE_DAYS = 6
 
-# Працівник може зробити максимум 2 власні бронювання
-# протягом одного календарного дня.
+# Працівник може зробити максимум 2 БРОНЮВАННЯ за один календарний день
 DAILY_BOOKING_LIMIT = 2
 
 
@@ -45,6 +51,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s",
     level=logging.INFO,
 )
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,9 +64,12 @@ DEFAULT_DATA = {
     "days_off": {},
     "pending": {},
     "daily_bookings": {},
+    "booking_history": {},
     "requests": {},
     "chat_ids": {},
+    "absence_cases": {},
 }
+
 
 def load_data():
     if not os.path.exists(DATA_FILE):
@@ -71,13 +81,15 @@ def load_data():
 
         for key, default in DEFAULT_DATA.items():
             if key not in result:
-                result[key] = (
-                    default.copy()
-                    if isinstance(default, dict)
-                    else list(default)
-                )
+                if isinstance(default, dict):
+                    result[key] = {}
+                elif isinstance(default, list):
+                    result[key] = []
+                else:
+                    result[key] = default
 
         return result
+
     except Exception as e:
         logger.exception("Помилка читання data.json: %s", e)
         return DEFAULT_DATA.copy()
@@ -89,8 +101,10 @@ employees = data["employees"]
 days_off = data["days_off"]
 pending = data["pending"]
 daily_bookings = data["daily_bookings"]
+booking_history = data["booking_history"]
 requests = data["requests"]
 chat_ids = data["chat_ids"]
+absence_cases = data["absence_cases"]
 
 
 def save_data():
@@ -98,15 +112,22 @@ def save_data():
     data["days_off"] = days_off
     data["pending"] = pending
     data["daily_bookings"] = daily_bookings
+    data["booking_history"] = booking_history
     data["requests"] = requests
     data["chat_ids"] = chat_ids
+    data["absence_cases"] = absence_cases
 
     with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(
+            data,
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
 
 
 # ============================================================
-# ДОПОМІЖНІ ФУНКЦІЇ
+# ЧАС / ДАТИ
 # ============================================================
 
 def now():
@@ -117,36 +138,31 @@ def today():
     return now().date()
 
 
-def normalize_username(value):
-    value = value.strip()
-    if not value.startswith("@"):
-        value = "@" + value
-    return value.lower()
-
-
-def username_from_user(user):
-    if not user or not user.username:
-        return None
-    return normalize_username(user.username)
-
-
-def is_admin(update):
-    return bool(
-        update.effective_user
-        and update.effective_user.id == ADMIN_ID
-    )
-
-
-def is_admin_query(query):
-    return bool(query and query.from_user.id == ADMIN_ID)
+def date_key(d):
+    return d.isoformat()
 
 
 def parse_date(value):
-    for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+    if not value:
+        return None
+
+    value = value.strip()
+
+    formats = [
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%d-%m-%Y",
+    ]
+
+    for fmt in formats:
         try:
-            return datetime.strptime(value, fmt).date()
+            return datetime.strptime(
+                value,
+                fmt,
+            ).date()
         except ValueError:
             pass
+
     return None
 
 
@@ -154,610 +170,330 @@ def format_date(d):
     return d.strftime("%d.%m.%Y")
 
 
-def date_key(d):
-    return d.isoformat()
-
-
-def month_name(month):
-    names = [
-        "",
-        "Січень", "Лютий", "Березень", "Квітень",
-        "Травень", "Червень", "Липень", "Серпень",
-        "Вересень", "Жовтень", "Листопад", "Грудень",
-    ]
-    return names[month]
-
-
 def month_bounds(d):
     first = d.replace(day=1)
-    last = d.replace(
-        day=calendar.monthrange(d.year, d.month)[1]
-    )
+
+    last_day = calendar.monthrange(
+        d.year,
+        d.month,
+    )[1]
+
+    last = d.replace(day=last_day)
+
     return first, last
 
 
-def employee_exists(username):
-    return username in employees
+def month_name_uk(month):
+    names = [
+        "",
+        "Січень",
+        "Лютий",
+        "Березень",
+        "Квітень",
+        "Травень",
+        "Червень",
+        "Липень",
+        "Серпень",
+        "Вересень",
+        "Жовтень",
+        "Листопад",
+        "Грудень",
+    ]
+
+    return names[month]
 
 
-def get_off_users(d):
-    return list(days_off.get(date_key(d), []))
+# ============================================================
+# USERNAME
+# ============================================================
+
+def normalize_username(value):
+    value = value.strip()
+
+    if not value.startswith("@"):
+        value = "@" + value
+
+    return value.lower()
 
 
-def get_pending_users(d):
-    return list(pending.get(date_key(d), []))
+def username_from_user(user):
+    if not user or not user.username:
+        return None
 
-
-def employee_off_count(username):
-    return sum(
-        1
-        for users in days_off.values()
-        if username in users
-    )
-
-
-def employee_pending_count(username):
-    return sum(
-        1
-        for users in pending.values()
-        if username in users
-    )
-
-
-def daily_booking_count(username):
-    key = date_key(today())
-    return int(
-        daily_bookings.get(key, {}).get(username, 0)
-    )
-
-
-def increment_daily_booking(username):
-    key = date_key(today())
-
-    if key not in daily_bookings:
-        daily_bookings[key] = {}
-
-    daily_bookings[key][username] = (
-        int(daily_bookings[key].get(username, 0)) + 1
-    )
-
-
-def is_self_booking_date_allowed(d):
-    """
-    Працівник самостійно може бронювати:
-    - тільки майбутній день;
-    - тільки поточний місяць;
-    - не 1-й день місяця;
-    - не останній день місяця.
-    """
-    current = today()
-    first, last = month_bounds(current)
-
-    if d <= current:
-        return False
-
-    if d.year != current.year or d.month != current.month:
-        return False
-
-    if d == first:
-        return False
-
-    if d == last:
-        return False
-
-    return True
-
-
-def cleanup_old_data():
-    current = today()
-
-    for storage in (days_off, pending):
-        for key in list(storage.keys()):
-            d = parse_date(key)
-            if d is None or d < current:
-                del storage[key]
-
-    for key in list(daily_bookings.keys()):
-        d = parse_date(key)
-        if d is None or d < current - timedelta(days=7):
-            del daily_bookings[key]
-
-    save_data()
+    return normalize_username(user.username)
 
 
 def remember_chat(update):
-    """
-    Telegram не дозволяє боту просто знайти chat_id людини
-    за username. Тому запам'ятовуємо chat_id, коли працівник
-    взаємодіє з ботом.
-    """
     user = update.effective_user
     chat = update.effective_chat
 
     if user and user.username and chat:
         username = username_from_user(user)
+
         if username:
             chat_ids[username] = chat.id
             save_data()
 
 
 # ============================================================
-# СТАТИСТИКА
+# ПЕРЕВІРКИ
 # ============================================================
 
-def stats_text():
-    if not employees:
-        return "📊 Список працівників порожній."
+def is_admin(update):
+    user = update.effective_user
 
-    result = ["📊 ВИХІДНІ ПРАЦІВНИКІВ\n"]
+    return bool(
+        user and
+        user.id == ADMIN_ID
+    )
 
-    for username in sorted(
-        employees,
-        key=lambda u: (-employee_off_count(u), u),
-    ):
-        booked = employee_off_count(username)
-        waiting = employee_pending_count(username)
 
-        line = f"{username} — {booked}"
+def is_admin_query(query):
+    user = query.from_user
 
-        if waiting:
-            line += f" (+{waiting} очікує)"
+    return bool(
+        user and
+        user.id == ADMIN_ID
+    )
 
-        result.append(line)
 
-    return "\n".join(result)
+def employee_exists(username):
+    return username in employees
 
 
 # ============================================================
-# /START
+# ВИХІДНІ
 # ============================================================
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    remember_chat(update)
-
-    if is_admin(update):
-        await update.message.reply_text(
-            "👑 АДМІНІСТРАТОР\n\n"
-            "Працівники:\n"
-            "/add @username — додати\n"
-            "/remove @username — видалити\n"
-            "/people — список\n"
-            "/stats — статистика вихідних\n\n"
-            "Календар:\n"
-            "/calendar — календар\n"
-            "/today — графік сьогодні\n"
-            "/schedule — графік завтра\n\n"
-            "Адмінські дії:\n"
-            "/adminoff @username ДАТА — додати вихідний\n"
-            "/admincancel @username ДАТА — скасувати\n"
-            "/absence @username — зафіксувати прогул\n"
-            "/approve ID — підтвердити заявку\n"
-            "/reject ID — відхилити заявку"
+def get_off_users(d):
+    return list(
+        days_off.get(
+            date_key(d),
+            [],
         )
-        return
+    )
 
-    username = username_from_user(update.effective_user)
 
-    if username and employee_exists(username):
-        await update.message.reply_text(
-            f"Привіт, {username}!\n\n"
-            "📅 /calendar — календар\n"
-            "🏖 /off ДАТА — забронювати вихідний\n"
-            "❌ /cancel ДАТА — скасувати\n"
-            "📋 /mydays — мої вихідні\n"
-            "📅 /schedule — графік завтра"
+def get_pending_users(d):
+    return list(
+        pending.get(
+            date_key(d),
+            [],
+        )
+    )
+
+
+def employee_off_count(username):
+    count = 0
+
+    for users in days_off.values():
+        if username in users:
+            count += 1
+
+    return count
+
+
+def employee_pending_count(username):
+    count = 0
+
+    for users in pending.values():
+        if username in users:
+            count += 1
+
+    return count
+
+
+# ============================================================
+# ЩОДЕННИЙ ЛІМІТ БРОНЮВАНЬ
+# ============================================================
+
+def daily_booking_key(username, booking_day=None):
+    if booking_day is None:
+        booking_day = today()
+
+    return f"{username}|{date_key(booking_day)}"
+
+
+def daily_booking_count(username, booking_day=None):
+    key = daily_booking_key(
+        username,
+        booking_day,
+    )
+
+    return int(
+        daily_bookings.get(
+            key,
+            0,
+        )
+    )
+
+
+def increment_daily_booking(
+    username,
+    booking_day=None,
+):
+    key = daily_booking_key(
+        username,
+        booking_day,
+    )
+
+    daily_bookings[key] = (
+        daily_bookings.get(key, 0) + 1
+    )
+
+
+def decrement_daily_booking(
+    username,
+    booking_day=None,
+):
+    key = daily_booking_key(
+        username,
+        booking_day,
+    )
+
+    current = daily_bookings.get(
+        key,
+        0,
+    )
+
+    if current <= 1:
+        daily_bookings.pop(
+            key,
+            None,
         )
     else:
-        await update.message.reply_text(
-            "Ти ще не доданий до списку працівників."
-        )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await start(update, context)
+        daily_bookings[key] = current - 1
 
 
 # ============================================================
-# ПРАЦІВНИКИ
+# ІСТОРІЯ БРОНЮВАНЬ
+#
+# Тут зберігаємо, В ЯКИЙ ДЕНЬ працівник зробив бронювання.
+#
+# Це головне виправлення:
+#
+# Якщо працівник сьогодні зробив 2 бронювання,
+# а потім сьогодні скасував одне з них,
+# одне денне бронювання повертається.
+#
+# Якщо він скасовує старе бронювання, зроблене вчора,
+# сьогоднішній ліміт не змінюється.
 # ============================================================
 
-async def add_employee(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
-        return
+def add_booking_history(
+    username,
+    off_date,
+    booking_day=None,
+    source="employee",
+):
+    if booking_day is None:
+        booking_day = today()
 
-    if not context.args:
-        await update.message.reply_text(
-            "Формат:\n/add @username"
-        )
-        return
+    item = {
+        "off_date": date_key(off_date),
+        "booking_day": date_key(booking_day),
+        "source": source,
+    }
 
-    username = normalize_username(context.args[0])
-
-    if employee_exists(username):
-        await update.message.reply_text(
-            f"ℹ️ {username} вже є у списку."
-        )
-        return
-
-    employees.append(username)
-    save_data()
-
-    await update.message.reply_text(
-        f"✅ Працівника {username} додано."
+    history = booking_history.setdefault(
+        username,
+        [],
     )
 
+    history.append(item)
 
-async def remove_employee(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
-        return
 
-    if not context.args:
-        await update.message.reply_text(
-            "Формат:\n/remove @username"
-        )
-        return
-
-    username = normalize_username(context.args[0])
-
-    if not employee_exists(username):
-        await update.message.reply_text(
-            f"ℹ️ {username} не знайдений."
-        )
-        return
-
-    employees.remove(username)
-
-    for storage in (days_off, pending):
-        for key in list(storage.keys()):
-            if username in storage[key]:
-                storage[key].remove(username)
-            if not storage[key]:
-                del storage[key]
-
-    for key in list(daily_bookings.keys()):
-        daily_bookings[key].pop(username, None)
-        if not daily_bookings[key]:
-            del daily_bookings[key]
-
-    chat_ids.pop(username, None)
-
-    for request_id in list(requests.keys()):
-        if requests[request_id].get("username") == username:
-            del requests[request_id]
-
-    save_data()
-
-    await update.message.reply_text(
-        f"✅ {username} видалено."
+def remove_booking_history(
+    username,
+    off_date,
+):
+    history = booking_history.get(
+        username,
+        [],
     )
 
+    target = date_key(off_date)
 
-async def people(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
-        return
+    for i in range(
+        len(history) - 1,
+        -1,
+        -1,
+    ):
+        item = history[i]
 
-    if not employees:
-        await update.message.reply_text(
-            "👥 Список працівників порожній."
-        )
-        return
+        if item.get("off_date") == target:
+            removed = history.pop(i)
 
-    text = "👥 ПРАЦІВНИКИ\n\n"
+            if not history:
+                booking_history.pop(
+                    username,
+                    None,
+                )
 
-    for i, username in enumerate(employees, 1):
-        text += f"{i}. {username}\n"
+            return removed
 
-    await update.message.reply_text(text)
+    return None
 
 
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
-        return
+def find_booking_history(
+    username,
+    off_date,
+):
+    history = booking_history.get(
+        username,
+        []
 
-    await update.message.reply_text(stats_text())
+    )
+
+    target = date_key(off_date)
+
+    for item in history:
+        if item.get("off_date") == target:
+            return item
+
+    return None
 
 
 # ============================================================
-# КАЛЕНДАР
+# ПРАВИЛА САМОСТІЙНОГО БРОНЮВАННЯ
 # ============================================================
 
-def calendar_keyboard(year, month):
+def is_self_booking_date_allowed(d):
     current = today()
 
-    keyboard = [[
-        InlineKeyboardButton(
-            f"📅 {month_name(month)} {year}",
-            callback_data="noop",
-        )
-    ]]
+    # Тільки майбутня дата
+    if d <= current:
+        return False
 
-    keyboard.append([
-        InlineKeyboardButton("Пн", callback_data="noop"),
-        InlineKeyboardButton("Вт", callback_data="noop"),
-        InlineKeyboardButton("Ср", callback_data="noop"),
-        InlineKeyboardButton("Чт", callback_data="noop"),
-        InlineKeyboardButton("Пт", callback_data="noop"),
-        InlineKeyboardButton("Сб", callback_data="noop"),
-        InlineKeyboardButton("Нд", callback_data="noop"),
-    ])
-
-    for week in calendar.Calendar(
-        firstweekday=0
-    ).monthdayscalendar(year, month):
-
-        row = []
-
-        for number in week:
-            if number == 0:
-                row.append(
-                    InlineKeyboardButton(
-                        " ",
-                        callback_data="noop",
-                    )
-                )
-                continue
-
-            d = date(year, month, number)
-            off = len(get_off_users(d))
-            waiting = len(get_pending_users(d))
-
-            if off >= 4:
-                icon = "🔴"
-            elif off > 0:
-                icon = "🟠"
-            elif waiting > 0:
-                icon = "🟡"
-            else:
-                icon = "🟢"
-
-            if (
-                year == current.year
-                and month == current.month
-                and (
-                    d <= current
-                    or d.day == 1
-                    or d == month_bounds(current)[1]
-                )
-            ):
-                icon = "⚪"
-
-            row.append(
-                InlineKeyboardButton(
-                    f"{icon}{number}",
-                    callback_data=(
-                        f"day:{year}:{month}:{number}"
-                    ),
-                )
-            )
-
-        keyboard.append(row)
-
-    prev_month = month - 1
-    prev_year = year
-
-    if prev_month == 0:
-        prev_month = 12
-        prev_year -= 1
-
-    next_month = month + 1
-    next_year = year
-
-    if next_month == 13:
-        next_month = 1
-        next_year += 1
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "◀️",
-            callback_data=f"month:{prev_year}:{prev_month}",
-        ),
-        InlineKeyboardButton(
-            "📍 Поточний",
-            callback_data=f"month:{current.year}:{current.month}",
-        ),
-        InlineKeyboardButton(
-            "▶️",
-            callback_data=f"month:{next_year}:{next_month}",
-        ),
-    ])
-
-    return InlineKeyboardMarkup(keyboard)
-
-
-async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    remember_chat(update)
-
-    if not is_admin(update):
-        username = username_from_user(update.effective_user)
-
-        if not username or not employee_exists(username):
-            await update.message.reply_text(
-                "❌ Ти не є працівником."
-            )
-            return
-
-    cleanup_old_data()
-
-    d = today()
-
-    await update.message.reply_text(
-        "📅 КАЛЕНДАР\n\n"
-        "🟢 — немає вихідних\n"
-        "🟠 — є вихідні\n"
-        "🟡 — є заявки\n"
-        "🔴 — 4/4 місця\n"
-        "⚪ — дата недоступна\n\n"
-        "Натисни на дату, щоб побачити деталі.",
-        reply_markup=calendar_keyboard(
-            d.year,
-            d.month,
-        ),
-    )
-
-
-async def calendar_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    username = username_from_user(query.from_user)
-    if username:
-        chat_ids[username] = query.message.chat.id
-        save_data()
-
-    if not is_admin_query(query):
-        if not username or not employee_exists(username):
-            await query.answer(
-                "❌ Ти не є працівником.",
-                show_alert=True,
-            )
-            return
-
-    if query.data == "noop":
-        return
-
-    if query.data.startswith("month:"):
-        _, y, m = query.data.split(":")
-        await query.edit_message_reply_markup(
-            reply_markup=calendar_keyboard(
-                int(y),
-                int(m),
-            )
-        )
-        return
-
-    if query.data.startswith("day:"):
-        _, y, m, day_number = query.data.split(":")
-        d = date(
-            int(y),
-            int(m),
-            int(day_number),
-        )
-
-        await show_day(
-            query,
-            d,
-            username,
-            is_admin_query(query),
-        )
-
-
-async def show_day(query, d, username, admin):
-    off = get_off_users(d)
-    waiting = get_pending_users(d)
-
-    text = (
-        f"📅 {format_date(d)}\n\n"
-        f"🏖 ВИХІДНИЙ: {len(off)}/{MAX_OFF_PER_DAY}\n"
-    )
-
-    if off:
-        text += "\n".join(f"• {u}" for u in off)
-    else:
-        text += "• Ніхто"
-
-    if waiting:
-        text += (
-            "\n\n⏳ ОЧІКУЮТЬ РІШЕННЯ:\n"
-            + "\n".join(f"• {u}" for u in waiting)
-        )
-
-    keyboard = []
-
-    if admin:
-        keyboard.append([
-            InlineKeyboardButton(
-                "◀️ До календаря",
-                callback_data=f"month:{d.year}:{d.month}",
-            )
-        ])
-
-        await query.edit_message_text(
-            text,
-            reply_markup=InlineKeyboardMarkup(keyboard),
-        )
-        return
-
-    # Кнопки працівника.
-    if username in off:
-        keyboard.append([
-            InlineKeyboardButton(
-                "❌ Скасувати мій вихідний",
-                callback_data=f"cancel:{date_key(d)}",
-            )
-        ])
-
-    elif username in waiting:
-        keyboard.append([
-            InlineKeyboardButton(
-                "❌ Скасувати заявку",
-                callback_data=f"cancel:{date_key(d)}",
-            )
-        ])
-
-    elif (
-        d > today()
-        and len(off) < MAX_OFF_PER_DAY
-        and employee_off_count(username) < MAX_EMPLOYEE_DAYS
-        and daily_booking_count(username) < DAILY_BOOKING_LIMIT
-        and is_self_booking_date_allowed(d)
+    # Тільки поточний місяць
+    if (
+        d.year != current.year
+        or d.month != current.month
     ):
-        if len(off) < AUTO_OFF_PER_DAY:
-            button_text = "🏖 Забронювати"
-        else:
-            button_text = "📩 Подати заявку адміну"
+        return False
 
-        keyboard.append([
-            InlineKeyboardButton(
-                button_text,
-                callback_data=f"book:{date_key(d)}",
-            )
-        ])
+    first, last = month_bounds(current)
 
-    # Причини недоступності.
-    if d <= today():
-        text += "\n\n⚪ Ця дата вже минула або сьогодні."
-    elif (
-        d.year != today().year
-        or d.month != today().month
-    ):
-        text += (
-            "\n\n⚪ Самостійне бронювання можливе "
-            "лише в поточному місяці."
-        )
-    elif d.day == 1 or d == month_bounds(today())[1]:
-        text += "\n\n⚪ Ця дата заборонена правилами."
-    elif len(off) >= MAX_OFF_PER_DAY:
-        text += "\n\n🔴 На цю дату вже 4/4."
-    elif employee_off_count(username) >= MAX_EMPLOYEE_DAYS:
-        text += (
-            "\n\n⚠️ У тебе вже 6 вихідних. "
-            "Додаткові — тільки через адміна."
-        )
-    elif daily_booking_count(username) >= DAILY_BOOKING_LIMIT:
-        text += (
-            "\n\n⚠️ Сьогодні вже використано 2 бронювання. "
-            "Нові будуть доступні після 00:00."
-        )
-    elif len(off) >= AUTO_OFF_PER_DAY:
-        text += (
-            "\n\nℹ️ Перші 2 місця зайняті. "
-            "Третє/четверте місце потребує рішення адміна."
-        )
+    # Не можна перший день
+    if d == first:
+        return False
 
-    keyboard.append([
-        InlineKeyboardButton(
-            "◀️ До календаря",
-            callback_data=f"month:{d.year}:{d.month}",
-        )
-    ])
+    # Не можна останній день
+    if d == last:
+        return False
 
-    await query.edit_message_text(
-        text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+    return True
+
+
+# ============================================================
+# REQUEST ID
+# ============================================================
+
+def create_request_id():
+    return datetime.now(
+        TIMEZONE
+    ).strftime(
+        "REQ-%Y%m%d-%H%M%S-%f"
     )
 
 
@@ -765,123 +501,135 @@ async def show_day(query, d, username, admin):
 # БРОНЮВАННЯ
 # ============================================================
 
-async def off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    remember_chat(update)
+async def book_for_employee(
+    username,
+    d,
+    context,
+):
+    current = today()
 
-    username = username_from_user(update.effective_user)
-
-    if not username or not employee_exists(username):
-        await update.message.reply_text(
-            "❌ Ти не є працівником."
-        )
-        return
-
-    if not context.args:
-        await update.message.reply_text(
-            "Формат:\n/off 25.08.2026"
-        )
-        return
-
-    d = parse_date(context.args[0])
-
-    if not d:
-        await update.message.reply_text(
-            "❌ Неправильний формат дати."
-        )
-        return
-
-    ok, message = await book_for_employee(
-        username,
-        d,
-        context,
-    )
-
-    await update.message.reply_text(message)
-
-
-async def book_for_employee(username, d, context):
-    # Майбутня дата.
-    if d <= today():
+    # Тільки майбутні дати
+    if d <= current:
         return False, (
             "❌ Вихідний можна бронювати "
             "тільки на майбутню дату."
         )
 
-    # Поточний місяць.
+    # Тільки поточний місяць
     if (
-        d.year != today().year
-        or d.month != today().month
+        d.year != current.year
+        or d.month != current.month
     ):
         return False, (
             "❌ Працівники можуть самостійно "
             "бронювати тільки дати поточного місяця."
         )
 
-    first, last = month_bounds(today())
+    first, last = month_bounds(current)
 
+    # Перший день
     if d == first:
         return False, (
-            "❌ Перший день місяця недоступний."
+            "❌ Перший день місяця "
+            "недоступний для бронювання."
         )
 
+    # Останній день
     if d == last:
         return False, (
-            "❌ Останній день місяця недоступний."
+            "❌ Останній день місяця "
+            "недоступний для бронювання."
         )
 
     key = date_key(d)
 
-    off = days_off.setdefault(key, [])
-    waiting = pending.setdefault(key, [])
+    off = days_off.setdefault(
+        key,
+        [],
+    )
 
+    waiting = pending.setdefault(
+        key,
+        [],
+    )
+
+    # Уже має вихідний
     if username in off:
         return False, (
-            f"ℹ️ {format_date(d)} вже заброньовано."
+            f"ℹ️ {format_date(d)} "
+            "вже заброньовано."
         )
 
+    # Уже є заявка
     if username in waiting:
         return False, (
             f"⏳ Заявка на {format_date(d)} "
-            "вже очікує рішення."
+            "вже очікує рішення адміністратора."
         )
 
-    # Загальний максимум 6.
+    # Максимум 6 власних вихідних
     if employee_off_count(username) >= MAX_EMPLOYEE_DAYS:
         return False, (
-            "❌ У тебе вже 6 заброньованих вихідних.\n"
-            "Додаткові вихідні може призначити "
-            "тільки адміністратор."
+            "❌ У тебе вже 6 заброньованих "
+            "вихідних.\n\n"
+            "Додатковий вихідний може "
+            "призначити тільки адміністратор."
         )
 
-    # 2 бронювання на день.
-    if daily_booking_count(username) >= DAILY_BOOKING_LIMIT:
+    # Максимум 2 бронювання саме СЬОГОДНІ
+    #
+    # ВАЖЛИВО:
+    # після скасування бронювання, зробленого сьогодні,
+    # цей лічильник буде зменшений.
+    current_daily_count = daily_booking_count(
+        username,
+        current,
+    )
+
+    if current_daily_count >= DAILY_BOOKING_LIMIT:
         return False, (
-            "❌ Сьогодні ти вже використав 2 бронювання.\n"
-            "Нові бронювання будуть доступні після 00:00."
+            "❌ Сьогодні ти вже використав "
+            "2 бронювання.\n\n"
+            "Нові бронювання будуть доступні "
+            "після 00:00."
         )
 
-    # Загальна місткість дати.
+    # Загальна місткість дати
     if len(off) >= MAX_OFF_PER_DAY:
         return False, (
             "❌ На цю дату вже 4/4 працівники."
         )
 
-    # 1-й та 2-й — автоматично.
+    # Перші 2 місця — автоматично
     if len(off) < AUTO_OFF_PER_DAY:
         off.append(username)
-        increment_daily_booking(username)
+
+        increment_daily_booking(
+            username,
+            current,
+        )
+
+        add_booking_history(
+            username,
+            d,
+            current,
+            "employee",
+        )
+
         save_data()
 
         return True, (
             "✅ Вихідний заброньовано!\n\n"
             f"Дата: {format_date(d)}\n"
             f"Твої вихідні: "
-            f"{employee_off_count(username)}/{MAX_EMPLOYEE_DAYS}\n"
+            f"{employee_off_count(username)}/"
+            f"{MAX_EMPLOYEE_DAYS}\n"
             f"Сьогоднішні бронювання: "
-            f"{daily_booking_count(username)}/{DAILY_BOOKING_LIMIT}"
+            f"{daily_booking_count(username, current)}/"
+            f"{DAILY_BOOKING_LIMIT}"
         )
 
-    # 3-й та 4-й — заявка адміну.
+    # 3-тє та 4-те місце — тільки адмін
     request_id = create_request_id()
 
     requests[request_id] = {
@@ -889,23 +637,27 @@ async def book_for_employee(username, d, context):
         "date": key,
         "created_at": now().isoformat(),
         "status": "pending",
+        "source": "employee",
     }
 
     waiting.append(username)
+
     save_data()
 
     booked = employee_off_count(username)
 
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "✅ Підтвердити",
-            callback_data=f"approve:{request_id}",
-        ),
-        InlineKeyboardButton(
-            "❌ Відхилити",
-            callback_data=f"reject:{request_id}",
-        ),
-    ]])
+    keyboard = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(
+                "✅ Підтвердити",
+                callback_data=f"approve:{request_id}",
+            ),
+            InlineKeyboardButton(
+                "❌ Відхилити",
+                callback_data=f"reject:{request_id}",
+            ),
+        ]]
+    )
 
     try:
         await context.bot.send_message(
@@ -922,6 +674,7 @@ async def book_for_employee(username, d, context):
             ),
             reply_markup=keyboard,
         )
+
     except Exception as e:
         logger.exception(
             "Не вдалося надіслати заявку адміну: %s",
@@ -937,11 +690,717 @@ async def book_for_employee(username, d, context):
     )
 
 
-def create_request_id():
-    return (
-        datetime.now(TIMEZONE).strftime(
-            "REQ-%Y%m%d-%H%M%S-%f"
+# ============================================================
+# СКАСУВАННЯ ПРАЦІВНИКОМ
+# ============================================================
+
+def cancel_employee_day(
+    username,
+    d,
+):
+    key = date_key(d)
+
+    changed = False
+
+    # --------------------------------------------
+    # Підтверджений вихідний
+    # --------------------------------------------
+
+    if username in days_off.get(key, []):
+        days_off[key].remove(username)
+
+        if not days_off[key]:
+            days_off.pop(
+                key,
+                None,
+            )
+
+        changed = True
+
+        # Шукаємо, коли саме було зроблене бронювання
+        history = remove_booking_history(
+            username,
+            d,
         )
+
+        # ========================================
+        # ГОЛОВНЕ ВИПРАВЛЕННЯ
+        #
+        # Якщо цей вихідний був заброньований
+        # СЬОГОДНІ — повертаємо одне денне
+        # бронювання.
+        # ========================================
+
+        if history:
+            booking_day = parse_date(
+                history.get("booking_day")
+            )
+
+            source = history.get(
+                "source",
+                "employee",
+            )
+
+            if (
+                source == "employee"
+                and booking_day == today()
+            ):
+                decrement_daily_booking(
+                    username,
+                    today(),
+                )
+
+        save_data()
+
+        return True
+
+    # --------------------------------------------
+    # Заявка, яка ще очікує адміна
+    # --------------------------------------------
+
+    if username in pending.get(key, []):
+        pending[key].remove(username)
+
+        if not pending[key]:
+            pending.pop(
+                key,
+                None,
+            )
+
+        # Позначаємо відповідну заявку
+        for req in requests.values():
+            if (
+                req.get("username") == username
+                and req.get("date") == key
+                and req.get("status") == "pending"
+            ):
+                req["status"] = "cancelled"
+
+        save_data()
+
+        return True
+
+    return False
+
+
+async def cancel_command(
+    update,
+    context,
+):
+    remember_chat(update)
+
+    username = username_from_user(
+        update.effective_user
+    )
+
+    if not username or not employee_exists(username):
+        await update.message.reply_text(
+            "❌ Ти не є працівником."
+        )
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Формат:\n/cancel 25.08.2026"
+        )
+        return
+
+    d = parse_date(
+        context.args[0]
+    )
+
+    if not d:
+        await update.message.reply_text(
+            "❌ Неправильна дата."
+        )
+        return
+
+    changed = cancel_employee_day(
+        username,
+        d,
+    )
+
+    if changed:
+        await update.message.reply_text(
+            "✅ Вихідний скасовано.\n\n"
+            f"Дата: {format_date(d)}\n\n"
+            "Якщо це було бронювання, "
+            "зроблене сьогодні, одне денне "
+            "бронювання тобі повернуто.\n\n"
+            f"Сьогодні використано: "
+            f"{daily_booking_count(username)}/"
+            f"{DAILY_BOOKING_LIMIT}"
+        )
+    else:
+        await update.message.reply_text(
+            "ℹ️ На цю дату немає твого "
+            "вихідного або заявки."
+        )
+
+
+# ============================================================
+# CALLBACK СКАСУВАННЯ
+# ============================================================
+
+async def cancel_callback(
+    update,
+    context,
+):
+    query = update.callback_query
+
+    username = username_from_user(
+        query.from_user
+    )
+
+    if not username or not employee_exists(username):
+        await query.answer(
+            "❌ Ти не є працівником.",
+            show_alert=True,
+        )
+        return
+
+    _, value = query.data.split(
+        ":",
+        1,
+    )
+
+    d = parse_date(value)
+
+    if not d:
+        await query.answer(
+            "❌ Помилка дати.",
+            show_alert=True,
+        )
+        return
+
+    changed = cancel_employee_day(
+        username,
+        d,
+    )
+
+    if changed:
+        await query.answer(
+            "✅ Скасовано. Одне денне бронювання повернуто, якщо воно було зроблене сьогодні.",
+            show_alert=True,
+        )
+    else:
+        await query.answer(
+            "ℹ️ Нічого скасовувати.",
+            show_alert=True,
+        )
+
+    await show_day(
+        query,
+        d,
+        username,
+        False,
+    )
+
+
+# ============================================================
+# КАЛЕНДАР
+#
+# ЗЕЛЕНИЙ  = 0 зайнятих
+# ЖОВТИЙ   = 1 зайнятий
+# ОРАНЖЕВИЙ = 2
+# ЧЕРВОНИЙ = 3
+# СІРИЙ    = 4
+#
+# Перший та останній день місяця
+# показуються сірими/заблокованими,
+# бо бронювати їх не можна.
+# ============================================================
+
+def calendar_day_status(
+    d,
+    current_month=True,
+):
+    if current_month:
+        first, last = month_bounds(
+            today()
+        )
+
+        if d == first or d == last:
+            return "blocked"
+
+    count = len(
+        days_off.get(
+            date_key(d),
+            [],
+        )
+    )
+
+    if count == 0:
+        return "green"
+
+    if count == 1:
+        return "yellow"
+
+    if count == 2:
+        return "orange"
+
+    if count == 3:
+        return "red"
+
+    return "gray"
+
+
+def calendar_button_text(
+    d,
+    current_month=True,
+):
+    status = calendar_day_status(
+        d,
+        current_month,
+    )
+
+    if status == "blocked":
+        icon = "⬜"
+
+    elif status == "green":
+        icon = "🟢"
+
+    elif status == "yellow":
+        icon = "🟡"
+
+    elif status == "orange":
+        icon = "🟠"
+
+    elif status == "red":
+        icon = "🔴"
+
+    else:
+        icon = "⚪"
+
+    return f"{icon} {d.day}"
+
+
+def calendar_keyboard(
+    year,
+    month,
+):
+    current = today()
+
+    rows = []
+
+    # Заголовок
+    rows.append([
+        InlineKeyboardButton(
+            f"📅 {month_name_uk(month)} {year}",
+            callback_data="noop",
+        )
+    ])
+
+    # Дні тижня
+    rows.append([
+        InlineKeyboardButton("Пн", callback_data="noop"),
+        InlineKeyboardButton("Вт", callback_data="noop"),
+        InlineKeyboardButton("Ср", callback_data="noop"),
+        InlineKeyboardButton("Чт", callback_data="noop"),
+        InlineKeyboardButton("Пт", callback_data="noop"),
+        InlineKeyboardButton("Сб", callback_data="noop"),
+        InlineKeyboardButton("Нд", callback_data="noop"),
+    ])
+
+    cal = calendar.monthcalendar(
+        year,
+        month,
+    )
+
+    is_current_month = (
+        year == current.year
+        and month == current.month
+    )
+
+    for week in cal:
+        row = []
+
+        for day_number in week:
+            if day_number == 0:
+                row.append(
+                    InlineKeyboardButton(
+                        " ",
+                        callback_data="noop",
+                    )
+                )
+                continue
+
+            d = date(
+                year,
+                month,
+                day_number,
+            )
+
+            # Для поточного місяця
+            # перше/останнє число неактивні
+            status = calendar_day_status(
+                d,
+                is_current_month,
+            )
+
+            if status == "blocked":
+                row.append(
+                    InlineKeyboardButton(
+                        f"⬜ {day_number}",
+                        callback_data="noop",
+                    )
+                )
+            else:
+                row.append(
+                    InlineKeyboardButton(
+                        calendar_button_text(
+                            d,
+                            is_current_month,
+                        ),
+                        callback_data=(
+                            f"day:"
+                            f"{year}:"
+                            f"{month}:"
+                            f"{day_number}"
+                        ),
+                    )
+                )
+
+        rows.append(row)
+
+    # Навігація
+    previous_month = (
+        date(year, month, 1)
+        - timedelta(days=1)
+    )
+
+    next_month = (
+        date(
+            year,
+            month,
+            calendar.monthrange(
+                year,
+                month,
+            )[1],
+        )
+        + timedelta(days=1)
+    )
+
+    rows.append([
+        InlineKeyboardButton(
+            "◀️",
+            callback_data=(
+                f"month:"
+                f"{previous_month.year}:"
+                f"{previous_month.month}"
+            ),
+        ),
+        InlineKeyboardButton(
+            "📍 Поточний",
+            callback_data=(
+                f"month:"
+                f"{current.year}:"
+                f"{current.month}"
+            ),
+        ),
+        InlineKeyboardButton(
+            "▶️",
+            callback_data=(
+                f"month:"
+                f"{next_month.year}:"
+                f"{next_month.month}"
+            ),
+        ),
+    ])
+
+    return InlineKeyboardMarkup(rows)
+
+
+async def calendar_command(
+    update,
+    context,
+):
+    remember_chat(update)
+
+    username = username_from_user(
+        update.effective_user
+    )
+
+    if not is_admin(update):
+        if (
+            not username
+            or not employee_exists(username)
+        ):
+            await update.message.reply_text(
+                "❌ Ти не є працівником."
+            )
+            return
+
+    current = today()
+
+    await update.message.reply_text(
+        "📅 КАЛЕНДАР ВИХІДНИХ\n\n"
+        "🟢 — 0/4\n"
+        "🟡 — 1/4\n"
+        "🟠 — 2/4\n"
+        "🔴 — 3/4\n"
+        "⚪ — 4/4\n"
+        "⬜ — заборонена дата",
+        reply_markup=calendar_keyboard(
+            current.year,
+            current.month,
+        ),
+    )
+
+
+async def calendar_callback(
+    update,
+    context,
+):
+    query = update.callback_query
+
+    username = username_from_user(
+        query.from_user
+    )
+
+    if not is_admin_query(query):
+        if (
+            not username
+            or not employee_exists(username)
+        ):
+            await query.answer(
+                "❌ Ти не є працівником.",
+                show_alert=True,
+            )
+            return
+
+    await query.answer()
+
+    value = query.data
+
+    if value == "noop":
+        return
+
+    if value.startswith("month:"):
+        _, y, m = value.split(":")
+
+        await query.edit_message_reply_markup(
+            reply_markup=calendar_keyboard(
+                int(y),
+                int(m),
+            )
+        )
+
+        return
+
+    if value.startswith("day:"):
+        _, y, m, day_number = value.split(":")
+
+        d = date(
+            int(y),
+            int(m),
+            int(day_number),
+        )
+
+        await show_day(
+            query,
+            d,
+            username,
+            is_admin_query(query),
+        )
+
+
+# ============================================================
+# ДЕНЬ
+# ============================================================
+
+async def show_day(
+    query,
+    d,
+    username,
+    admin,
+):
+    off = get_off_users(d)
+    waiting = get_pending_users(d)
+
+    text = (
+        f"📅 {format_date(d)}\n\n"
+        f"🏖 ВИХІДНИЙ: "
+        f"{len(off)}/{MAX_OFF_PER_DAY}\n"
+    )
+
+    if off:
+        text += "\n".join(
+            f"• {u}"
+            for u in off
+        )
+    else:
+        text += "• Ніхто"
+
+    if waiting:
+        text += (
+            "\n\n⏳ ОЧІКУЮТЬ РІШЕННЯ:\n"
+            + "\n".join(
+                f"• {u}"
+                for u in waiting
+            )
+        )
+
+    keyboard = []
+
+    # --------------------------------------------
+    # АДМІН
+    # --------------------------------------------
+
+    if admin:
+        keyboard.append([
+            InlineKeyboardButton(
+                "◀️ До календаря",
+                callback_data=(
+                    f"month:"
+                    f"{d.year}:"
+                    f"{d.month}"
+                ),
+            )
+        ])
+
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(
+                keyboard
+            ),
+        )
+
+        return
+
+    # --------------------------------------------
+    # ПРАЦІВНИК
+    # --------------------------------------------
+
+    if username in off:
+        keyboard.append([
+            InlineKeyboardButton(
+                "❌ Скасувати мій вихідний",
+                callback_data=(
+                    f"cancel:{date_key(d)}"
+                ),
+            )
+        ])
+
+    elif username in waiting:
+        keyboard.append([
+            InlineKeyboardButton(
+                "❌ Скасувати заявку",
+                callback_data=(
+                    f"cancel:{date_key(d)}"
+                ),
+            )
+        ])
+
+    elif (
+        is_self_booking_date_allowed(d)
+        and len(off) < MAX_OFF_PER_DAY
+        and employee_off_count(username)
+        < MAX_EMPLOYEE_DAYS
+        and daily_booking_count(username)
+        < DAILY_BOOKING_LIMIT
+    ):
+        if len(off) < AUTO_OFF_PER_DAY:
+            button_text = "🏖 Забронювати"
+        else:
+            button_text = (
+                "📩 Подати заявку адміну"
+            )
+
+        keyboard.append([
+            InlineKeyboardButton(
+                button_text,
+                callback_data=(
+                    f"book:{date_key(d)}"
+                ),
+            )
+        ])
+
+    # --------------------------------------------
+    # ПОЯСНЕННЯ
+    # --------------------------------------------
+
+    current = today()
+
+    if d <= current:
+        text += (
+            "\n\n⚪ Ця дата вже минула "
+            "або сьогодні."
+        )
+
+    elif (
+        d.year != current.year
+        or d.month != current.month
+    ):
+        text += (
+            "\n\n⚪ Працівники можуть "
+            "самостійно бронювати тільки "
+            "дати поточного місяця."
+        )
+
+    else:
+        first, last = month_bounds(current)
+
+        if d == first:
+            text += (
+                "\n\n⬜ Перший день місяця "
+                "заборонений."
+            )
+
+        elif d == last:
+            text += (
+                "\n\n⬜ Останній день місяця "
+                "заборонений."
+            )
+
+        elif len(off) >= MAX_OFF_PER_DAY:
+            text += (
+                "\n\n⚪ На цю дату вже 4/4."
+            )
+
+        elif (
+            employee_off_count(username)
+            >= MAX_EMPLOYEE_DAYS
+        ):
+            text += (
+                "\n\n⚠️ У тебе вже 6 вихідних."
+                "\nДодаткові — тільки через адміна."
+            )
+
+        elif (
+            daily_booking_count(username)
+            >= DAILY_BOOKING_LIMIT
+        ):
+            text += (
+                "\n\n⚠️ Сьогодні вже "
+                "використано 2 бронювання."
+                "\nНові будуть доступні "
+                "після 00:00."
+            )
+
+        elif len(off) >= AUTO_OFF_PER_DAY:
+            text += (
+                "\n\nℹ️ Перші 2 місця зайняті."
+                "\nТретє/четверте місце потребує "
+                "рішення адміністратора."
+            )
+
+    keyboard.append([
+        InlineKeyboardButton(
+            "◀️ До календаря",
+            callback_data=(
+                f"month:"
+                f"{d.year}:"
+                f"{d.month}"
+            ),
+        )
+    ])
+
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(
+            keyboard
+        ),
     )
 
 
@@ -949,15 +1408,15 @@ def create_request_id():
 # CALLBACK БРОНЮВАННЯ
 # ============================================================
 
-async def book_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def book_callback(
+    update,
+    context,
+):
     query = update.callback_query
-    await query.answer()
 
-    username = username_from_user(query.from_user)
-
-    if username:
-        chat_ids[username] = query.message.chat.id
-        save_data()
+    username = username_from_user(
+        query.from_user
+    )
 
     if is_admin_query(query):
         await query.answer(
@@ -973,7 +1432,11 @@ async def book_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    _, value = query.data.split(":", 1)
+    _, value = query.data.split(
+        ":",
+        1,
+    )
+
     d = parse_date(value)
 
     if not d:
@@ -982,6 +1445,9 @@ async def book_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             show_alert=True,
         )
         return
+
+    chat_ids[username] = query.message.chat.id
+    save_data()
 
     ok, message = await book_for_employee(
         username,
@@ -1003,13 +1469,18 @@ async def book_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# СКАСУВАННЯ
+# /OFF
 # ============================================================
 
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def off_command(
+    update,
+    context,
+):
     remember_chat(update)
 
-    username = username_from_user(update.effective_user)
+    username = username_from_user(
+        update.effective_user
+    )
 
     if not username or not employee_exists(username):
         await update.message.reply_text(
@@ -1019,88 +1490,28 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not context.args:
         await update.message.reply_text(
-            "Формат:\n/cancel 25.08.2026"
+            "Формат:\n/off 25.08.2026"
         )
         return
 
-    d = parse_date(context.args[0])
+    d = parse_date(
+        context.args[0]
+    )
 
     if not d:
         await update.message.reply_text(
-            "❌ Неправильна дата."
+            "❌ Неправильний формат дати."
         )
         return
 
-    changed = cancel_employee_day(
+    ok, message = await book_for_employee(
         username,
         d,
+        context,
     )
 
     await update.message.reply_text(
-        "✅ Вихідний скасовано."
-        if changed
-        else "ℹ️ На цю дату немає твого вихідного."
-    )
-
-
-def cancel_employee_day(username, d):
-    key = date_key(d)
-    changed = False
-
-    if username in days_off.get(key, []):
-        days_off[key].remove(username)
-
-        if not days_off[key]:
-            del days_off[key]
-
-        changed = True
-
-    if username in pending.get(key, []):
-        pending[key].remove(username)
-
-        if not pending[key]:
-            del pending[key]
-
-        changed = True
-
-    if changed:
-        save_data()
-
-    return changed
-
-
-async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    username = username_from_user(query.from_user)
-
-    if not username or not employee_exists(username):
-        await query.answer(
-            "❌ Ти не є працівником.",
-            show_alert=True,
-        )
-        return
-
-    _, value = query.data.split(":", 1)
-    d = parse_date(value)
-
-    if cancel_employee_day(username, d):
-        await query.answer(
-            "✅ Скасовано.",
-            show_alert=True,
-        )
-    else:
-        await query.answer(
-            "ℹ️ Нічого скасовувати.",
-            show_alert=True,
-        )
-
-    await show_day(
-        query,
-        d,
-        username,
-        False,
+        message
     )
 
 
@@ -1108,10 +1519,15 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # МОЇ ВИХІДНІ
 # ============================================================
 
-async def mydays(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def mydays(
+    update,
+    context,
+):
     remember_chat(update)
 
-    username = username_from_user(update.effective_user)
+    username = username_from_user(
+        update.effective_user
+    )
 
     if not username or not employee_exists(username):
         await update.message.reply_text(
@@ -1124,6 +1540,7 @@ async def mydays(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for key, users in days_off.items():
         if username in users:
             d = parse_date(key)
+
             if d and d >= today():
                 booked.append(d)
 
@@ -1132,6 +1549,7 @@ async def mydays(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for key, users in pending.items():
         if username in users:
             d = parse_date(key)
+
             if d and d >= today():
                 waiting.append(d)
 
@@ -1142,40 +1560,336 @@ async def mydays(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📋 МОЇ ВИХІДНІ\n\n"
         f"Заброньовано: "
         f"{len(booked)}/{MAX_EMPLOYEE_DAYS}\n"
+        f"Сьогодні використано: "
+        f"{daily_booking_count(username)}/"
+        f"{DAILY_BOOKING_LIMIT}\n"
     )
 
     if booked:
         text += "\n🏖 Заброньовані:\n"
+
         for d in booked:
-            text += f"• {format_date(d)}\n"
+            text += (
+                f"• {format_date(d)}\n"
+            )
     else:
         text += "\n🏖 Немає.\n"
 
     if waiting:
         text += "\n⏳ Очікують адміна:\n"
+
         for d in waiting:
-            text += f"• {format_date(d)}\n"
+            text += (
+                f"• {format_date(d)}\n"
+            )
 
-    await update.message.reply_text(text)
+    await update.message.reply_text(
+        text
+    )
 
 
 # ============================================================
-# АДМІН: ДОДАТИ / СКАСУВАТИ
+# ПРАЦІВНИКИ
 # ============================================================
 
-async def adminoff(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def add_employee(
+    update,
+    context,
+):
     if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Формат:\n/add @username"
+        )
+        return
+
+    username = normalize_username(
+        context.args[0]
+    )
+
+    if employee_exists(username):
+        await update.message.reply_text(
+            f"ℹ️ {username} вже є у списку."
+        )
+        return
+
+    employees.append(username)
+
+    save_data()
+
+    await update.message.reply_text(
+        f"✅ Працівника {username} додано."
+    )
+
+
+async def remove_employee(
+    update,
+    context,
+):
+    if not is_admin(update):
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Формат:\n/remove @username"
+        )
+        return
+
+    username = normalize_username(
+        context.args[0]
+    )
+
+    if not employee_exists(username):
+        await update.message.reply_text(
+            f"❌ {username} не знайдений."
+        )
+        return
+
+    employees.remove(username)
+
+    # Прибираємо його майбутні вихідні
+    for key in list(days_off.keys()):
+        if username in days_off[key]:
+            days_off[key].remove(username)
+
+            if not days_off[key]:
+                days_off.pop(
+                    key,
+                    None,
+                )
+
+    # Прибираємо очікування
+    for key in list(pending.keys()):
+        if username in pending[key]:
+            pending[key].remove(username)
+
+            if not pending[key]:
+                pending.pop(
+                    key,
+                    None,
+                )
+
+    booking_history.pop(
+        username,
+        None,
+    )
+
+    chat_ids.pop(
+        username,
+        None,
+    )
+
+    save_data()
+
+    await update.message.reply_text(
+        f"✅ Працівника {username} видалено."
+    )
+
+
+async def people(
+    update,
+    context,
+):
+    if not is_admin(update):
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
+        return
+
+    if not employees:
+        await update.message.reply_text(
+            "👥 Список працівників порожній."
+        )
+        return
+
+    text = "👥 ПРАЦІВНИКИ\n\n"
+
+    for username in sorted(employees):
+        text += (
+            f"• {username}\n"
+        )
+
+    await update.message.reply_text(
+        text
+    )
+
+
+# ============================================================
+# СТАТИСТИКА
+# ============================================================
+
+def stats_text():
+    if not employees:
+        return (
+            "📊 Список працівників порожній."
+        )
+
+    result = [
+        "📊 ВИХІДНІ ПРАЦІВНИКІВ\n"
+    ]
+
+    for username in sorted(
+        employees,
+        key=lambda u: (
+            -employee_off_count(u),
+            u,
+        ),
+    ):
+        booked = employee_off_count(
+            username
+        )
+
+        waiting = employee_pending_count(
+            username
+        )
+
+        line = (
+            f"{username} — {booked}"
+        )
+
+        if waiting:
+            line += (
+                f" (+{waiting} очікує)"
+            )
+
+        result.append(line)
+
+    return "\n".join(result)
+
+
+async def stats(
+    update,
+    context,
+):
+    if not is_admin(update):
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
+        return
+
+    await update.message.reply_text(
+        stats_text()
+    )
+
+
+# ============================================================
+# ГРАФІК
+# ============================================================
+
+def schedule_text(d):
+    off = get_off_users(d)
+
+    working = [
+        username
+        for username in employees
+        if username not in off
+    ]
+
+    text = (
+        f"📅 ГРАФІК НА {format_date(d)}\n\n"
+        "🏖 ВИХІДНИЙ:\n"
+    )
+
+    if off:
+        text += "\n".join(
+            f"• {u}"
+            for u in off
+        )
+    else:
+        text += "• Ніхто"
+
+    text += "\n\n💼 В РОБОТІ:\n"
+
+    if working:
+        text += "\n".join(
+            f"• {u}"
+            for u in working
+        )
+    else:
+        text += "• Ніхто"
+
+    return text
+
+
+async def schedule(
+    update,
+    context,
+):
+    remember_chat(update)
+
+    if not is_admin(update):
+        username = username_from_user(
+            update.effective_user
+        )
+
+        if (
+            not username
+            or not employee_exists(username)
+        ):
+            await update.message.reply_text(
+                "❌ Ти не є працівником."
+            )
+            return
+
+    await update.message.reply_text(
+        schedule_text(
+            today() + timedelta(days=1)
+        )
+    )
+
+
+async def today_command(
+    update,
+    context,
+):
+    if not is_admin(update):
+        await update.message.reply_text(
+            "❌ Ця команда тільки "
+            "для адміністратора."
+        )
+        return
+
+    await update.message.reply_text(
+        schedule_text(today())
+    )
+
+
+# ============================================================
+# АДМІН: ADMINOFF
+# ============================================================
+
+async def adminoff(
+    update,
+    context,
+):
+    if not is_admin(update):
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
         return
 
     if len(context.args) < 2:
         await update.message.reply_text(
-            "Формат:\n/adminoff @username 25.08.2026"
+            "Формат:\n"
+            "/adminoff @username 25.08.2026"
         )
         return
 
-    username = normalize_username(context.args[0])
-    d = parse_date(context.args[1])
+    username = normalize_username(
+        context.args[0]
+    )
+
+    d = parse_date(
+        context.args[1]
+    )
 
     if not d:
         await update.message.reply_text(
@@ -1190,11 +1904,16 @@ async def adminoff(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     key = date_key(d)
-    off = days_off.setdefault(key, [])
+
+    off = days_off.setdefault(
+        key,
+        [],
+    )
 
     if username in off:
         await update.message.reply_text(
-            "ℹ️ Цей працівник вже має вихідний."
+            "ℹ️ Цей працівник вже має "
+            "вихідний."
         )
         return
 
@@ -1208,31 +1927,58 @@ async def adminoff(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if username in pending.get(key, []):
         pending[key].remove(username)
+
         if not pending[key]:
-            del pending[key]
+            pending.pop(
+                key,
+                None,
+            )
+
+    add_booking_history(
+        username,
+        d,
+        today(),
+        "admin",
+    )
 
     save_data()
 
     await update.message.reply_text(
         "✅ Адмін додав вихідний.\n\n"
         f"{username} — {format_date(d)}\n"
-        f"Всього: {employee_off_count(username)}"
+        f"Всього: "
+        f"{employee_off_count(username)}"
     )
 
 
-async def admincancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ============================================================
+# АДМІН: ADMIN CANCEL
+# ============================================================
+
+async def admincancel(
+    update,
+    context,
+):
     if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
         return
 
     if len(context.args) < 2:
         await update.message.reply_text(
-            "Формат:\n/admincancel @username 25.08.2026"
+            "Формат:\n"
+            "/admincancel @username 25.08.2026"
         )
         return
 
-    username = normalize_username(context.args[0])
-    d = parse_date(context.args[1])
+    username = normalize_username(
+        context.args[0]
+    )
+
+    d = parse_date(
+        context.args[1]
+    )
 
     if not d:
         await update.message.reply_text(
@@ -1242,16 +1988,29 @@ async def admincancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     key = date_key(d)
 
-    if username not in days_off.get(key, []):
+    if username not in days_off.get(
+        key,
+        [],
+    ):
         await update.message.reply_text(
             "ℹ️ Вихідного на цю дату немає."
         )
         return
 
-    days_off[key].remove(username)
+    days_off[key].remove(
+        username
+    )
 
     if not days_off[key]:
-        del days_off[key]
+        days_off.pop(
+            key,
+            None,
+        )
+
+    remove_booking_history(
+        username,
+        d,
+    )
 
     save_data()
 
@@ -1262,10 +2021,13 @@ async def admincancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# ПІДТВЕРДЖЕННЯ ЗАЯВОК
+# ЗАЯВКИ
 # ============================================================
 
-async def approve_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def approve_callback(
+    update,
+    context,
+):
     query = update.callback_query
 
     if not is_admin_query(query):
@@ -1277,29 +2039,42 @@ async def approve_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-    request_id = query.data.split(":", 1)[1]
-    req = requests.get(request_id)
+    request_id = query.data.split(
+        ":",
+        1,
+    )[1]
 
-    if not req or req.get("status") != "pending":
+    req = requests.get(
+        request_id
+    )
+
+    if (
+        not req
+        or req.get("status") != "pending"
+    ):
         await query.edit_message_text(
             "ℹ️ Заявка вже оброблена."
         )
         return
 
     username = req["username"]
-    d = parse_date(req["date"])
-    key = date_key(d)
 
-    if username not in pending.get(key, []):
-        req["status"] = "cancelled"
-        save_data()
+    d = parse_date(
+        req["date"]
+    )
 
+    if not d:
         await query.edit_message_text(
-            "ℹ️ Заявка вже неактивна."
+            "❌ Помилка дати."
         )
         return
 
-    off = days_off.setdefault(key, [])
+    key = date_key(d)
+
+    off = days_off.setdefault(
+        key,
+        [],
+    )
 
     if len(off) >= MAX_OFF_PER_DAY:
         await query.edit_message_text(
@@ -1307,43 +2082,68 @@ async def approve_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Адмін може підтвердити навіть понад 2
-    # або понад звичайні 6.
-    off.append(username)
+    if username not in off:
+        off.append(username)
 
-    pending[key].remove(username)
-    if not pending[key]:
-        del pending[key]
+    if username in pending.get(
+        key,
+        [],
+    ):
+        pending[key].remove(
+            username
+        )
+
+        if not pending[key]:
+            pending.pop(
+                key,
+                None,
+            )
 
     req["status"] = "approved"
+
+    add_booking_history(
+        username,
+        d,
+        today(),
+        "admin",
+    )
+
     save_data()
 
     await query.edit_message_text(
         "✅ ЗАЯВКУ ПІДТВЕРДЖЕНО\n\n"
         f"Працівник: {username}\n"
         f"Дата: {format_date(d)}\n"
-        f"Всього вихідних: {employee_off_count(username)}"
+        f"Всього вихідних: "
+        f"{employee_off_count(username)}"
     )
 
-    chat_id = chat_ids.get(username)
+    chat_id = chat_ids.get(
+        username
+    )
 
     if chat_id:
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    "✅ Адміністратор підтвердив твій вихідний.\n\n"
+                    "✅ Адміністратор підтвердив "
+                    "твій вихідний.\n\n"
                     f"Дата: {format_date(d)}"
                 ),
             )
         except Exception as e:
-            logger.error(
-                "Помилка повідомлення працівнику: %s",
+            logger.exception(
+                "Помилка повідомлення "
+                "працівнику: %s",
                 e,
             )
 
 
-async def reject_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def reject_callback(
+    update,
+    context,
+):
     query = update.callback_query
 
     if not is_admin_query(query):
@@ -1355,25 +2155,48 @@ async def reject_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
 
-    request_id = query.data.split(":", 1)[1]
-    req = requests.get(request_id)
+    request_id = query.data.split(
+        ":",
+        1,
+    )[1]
 
-    if not req or req.get("status") != "pending":
+    req = requests.get(
+        request_id
+    )
+
+    if (
+        not req
+        or req.get("status") != "pending"
+    ):
         await query.edit_message_text(
             "ℹ️ Заявка вже оброблена."
         )
         return
 
     username = req["username"]
-    d = parse_date(req["date"])
+
+    d = parse_date(
+        req["date"]
+    )
+
     key = date_key(d)
 
-    if username in pending.get(key, []):
-        pending[key].remove(username)
+    if username in pending.get(
+        key,
+        [],
+    ):
+        pending[key].remove(
+            username
+        )
+
         if not pending[key]:
-            del pending[key]
+            pending.pop(
+                key,
+                None,
+            )
 
     req["status"] = "rejected"
+
     save_data()
 
     await query.edit_message_text(
@@ -1382,28 +2205,36 @@ async def reject_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Дата: {format_date(d)}"
     )
 
-    chat_id = chat_ids.get(username)
+    chat_id = chat_ids.get(
+        username
+    )
 
     if chat_id:
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    "❌ Адміністратор відхилив заявку "
-                    "на вихідний.\n\n"
+                    "❌ Адміністратор відхилив "
+                    "заявку на вихідний.\n\n"
                     f"Дата: {format_date(d)}"
                 ),
             )
         except Exception as e:
-            logger.error(
-                "Помилка повідомлення працівнику: %s",
+            logger.exception(
+                "Помилка повідомлення "
+                "працівнику: %s",
                 e,
             )
 
 
-async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def approve_command(
+    update,
+    context,
+):
     if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
         return
 
     if not context.args:
@@ -1412,19 +2243,33 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    req = requests.get(context.args[0])
+    request_id = context.args[0]
 
-    if not req or req.get("status") != "pending":
+    req = requests.get(
+        request_id
+    )
+
+    if (
+        not req
+        or req.get("status") != "pending"
+    ):
         await update.message.reply_text(
             "❌ Активної заявки з таким ID немає."
         )
         return
 
     username = req["username"]
-    d = parse_date(req["date"])
+
+    d = parse_date(
+        req["date"]
+    )
+
     key = date_key(d)
 
-    off = days_off.setdefault(key, [])
+    off = days_off.setdefault(
+        key,
+        [],
+    )
 
     if len(off) >= MAX_OFF_PER_DAY:
         await update.message.reply_text(
@@ -1432,26 +2277,70 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    off.append(username)
+    if username not in off:
+        off.append(username)
 
-    if username in pending.get(key, []):
-        pending[key].remove(username)
+    if username in pending.get(
+        key,
+        [],
+    ):
+        pending[key].remove(
+            username
+        )
+
         if not pending[key]:
-            del pending[key]
+            pending.pop(
+                key,
+                None,
+            )
 
     req["status"] = "approved"
+
+    add_booking_history(
+        username,
+        d,
+        today(),
+        "admin",
+    )
+
     save_data()
 
     await update.message.reply_text(
         "✅ Підтверджено.\n\n"
         f"{username} — {format_date(d)}\n"
-        f"Всього: {employee_off_count(username)}"
+        f"Всього: "
+        f"{employee_off_count(username)}"
     )
 
+    chat_id = chat_ids.get(
+        username
+    )
 
-async def reject_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "✅ Адміністратор підтвердив "
+                    "твій вихідний.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.exception(
+                "Помилка повідомлення: %s",
+                e,
+            )
+
+
+async def reject_command(
+    update,
+    context,
+):
     if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
         return
 
     if not context.args:
@@ -1460,24 +2349,45 @@ async def reject_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    req = requests.get(context.args[0])
+    request_id = context.args[0]
 
-    if not req or req.get("status") != "pending":
+    req = requests.get(
+        request_id
+    )
+
+    if (
+        not req
+        or req.get("status") != "pending"
+    ):
         await update.message.reply_text(
             "❌ Активної заявки з таким ID немає."
         )
         return
 
     username = req["username"]
-    d = parse_date(req["date"])
+
+    d = parse_date(
+        req["date"]
+    )
+
     key = date_key(d)
 
-    if username in pending.get(key, []):
-        pending[key].remove(username)
+    if username in pending.get(
+        key,
+        [],
+    ):
+        pending[key].remove(
+            username
+        )
+
         if not pending[key]:
-            del pending[key]
+            pending.pop(
+                key,
+                None,
+            )
 
     req["status"] = "rejected"
+
     save_data()
 
     await update.message.reply_text(
@@ -1485,14 +2395,48 @@ async def reject_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{username} — {format_date(d)}"
     )
 
+    chat_id = chat_ids.get(
+        username
+    )
+
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "❌ Адміністратор відхилив "
+                    "твою заявку.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.exception(
+                "Помилка повідомлення: %s",
+                e,
+            )
+
 
 # ============================================================
 # ПРОГУЛ
+#
+# АДМІН:
+# /absence @username
+#
+# Адмін НЕ вибирає дату.
+#
+# Працівник отримує повідомлення
+# і САМ вибирає майбутній вихідний,
+# який буде скасований.
 # ============================================================
 
-async def absence(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def absence(
+    update,
+    context,
+):
     if not is_admin(update):
-        await update.message.reply_text("❌ Немає прав.")
+        await update.message.reply_text(
+            "❌ Немає прав."
+        )
         return
 
     if not context.args:
@@ -1501,7 +2445,9 @@ async def absence(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    username = normalize_username(context.args[0])
+    username = normalize_username(
+        context.args[0]
+    )
 
     if not employee_exists(username):
         await update.message.reply_text(
@@ -1524,166 +2470,229 @@ async def absence(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not future_days:
         await update.message.reply_text(
-            f"⚠️ У {username} немає майбутніх "
-            "вихідних для скасування."
+            f"⚠️ У {username} немає "
+            "майбутніх вихідних для скасування."
         )
         return
+
+    # Створюємо case
+    case_id = (
+        f"ABS-"
+        f"{datetime.now(TIMEZONE).strftime('%Y%m%d%H%M%S%f')}"
+    )
+
+    absence_cases[case_id] = {
+        "username": username,
+        "created_at": now().isoformat(),
+        "status": "waiting_employee",
+    }
+
+    save_data()
 
     keyboard = []
 
     for d in future_days:
         keyboard.append([
             InlineKeyboardButton(
-                format_date(d),
+                f"❌ {format_date(d)}",
                 callback_data=(
-                    f"absence:{username}:{date_key(d)}"
+                    f"absence_select:"
+                    f"{case_id}:"
+                    f"{date_key(d)}"
                 ),
             )
         ])
 
-    await update.message.reply_text(
-        "⚠️ ПРОГУЛ\n\n"
-        f"Працівник: {username}\n"
-        "Оберіть майбутній вихідний, "
-        "який потрібно скасувати:",
-        reply_markup=InlineKeyboardMarkup(keyboard),
+    chat_id = chat_ids.get(
+        username
     )
 
+    # Якщо працівник ще не відкривав бота,
+    # бот не знає його chat_id.
+    if not chat_id:
+        await update.message.reply_text(
+            "⚠️ Прогул створено, але я не можу "
+            "надіслати повідомлення працівнику.\n\n"
+            f"{username} має спочатку відкрити "
+            "бота та натиснути /start."
+        )
+        return
 
-async def absence_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "⚠️ ПРОПУСК РОБОЧОЇ ЗМІНИ\n\n"
+                "Адміністратор зафіксував "
+                "твій прогул.\n\n"
+                "За пропуск робочої зміни без "
+                "заздалегідь заброньованого "
+                "вихідного буде скасовано один "
+                "із твоїх майбутніх вихідних.\n\n"
+                "⬇️ Обери сам, який саме "
+                "майбутній вихідний скасувати:"
+            ),
+            reply_markup=InlineKeyboardMarkup(
+                keyboard
+            ),
+        )
+
+        await update.message.reply_text(
+            f"⚠️ Прогул {username} зафіксовано.\n\n"
+            "Працівнику надіслано повідомлення "
+            "для самостійного вибору вихідного."
+        )
+
+    except Exception as e:
+        logger.exception(
+            "Не вдалося повідомити працівника: %s",
+            e,
+        )
+
+        await update.message.reply_text(
+            "❌ Не вдалося надіслати "
+            "повідомлення працівнику."
+        )
+
+
+async def absence_select_callback(
+    update,
+    context,
+):
     query = update.callback_query
 
-    if not is_admin_query(query):
+    username = username_from_user(
+        query.from_user
+    )
+
+    if not username or not employee_exists(username):
         await query.answer(
-            "❌ Тільки адміністратор.",
+            "❌ Ти не є працівником.",
             show_alert=True,
         )
         return
 
     await query.answer()
 
-    _, username, date_value = query.data.split(":", 2)
-    d = parse_date(date_value)
+    parts = query.data.split(
+        ":",
+        2,
+    )
 
-    if not d:
+    if len(parts) != 3:
         await query.edit_message_text(
-            "❌ Помилка дати."
+            "❌ Помилка."
+        )
+        return
+
+    _, case_id, date_value = parts
+
+    case = absence_cases.get(
+        case_id
+    )
+
+    if not case:
+        await query.edit_message_text(
+            "ℹ️ Ця заявка вже недоступна."
+        )
+        return
+
+    if case.get("status") != "waiting_employee":
+        await query.edit_message_text(
+            "ℹ️ Ця дія вже виконана."
+        )
+        return
+
+    if case.get("username") != username:
+        await query.answer(
+            "❌ Це не твоя заявка.",
+            show_alert=True,
+        )
+        return
+
+    d = parse_date(
+        date_value
+    )
+
+    if not d or d <= today():
+        await query.edit_message_text(
+            "❌ Цей вихідний уже не можна "
+            "скасувати через прогул."
         )
         return
 
     key = date_key(d)
 
-    if username not in days_off.get(key, []):
+    if username not in days_off.get(
+        key,
+        [],
+    ):
         await query.edit_message_text(
-            "ℹ️ Цей вихідний вже скасований."
+            "ℹ️ Цей вихідний уже був скасований."
         )
         return
 
-    days_off[key].remove(username)
+    # Скасовуємо саме обраний працівником
+    # майбутній вихідний.
+    days_off[key].remove(
+        username
+    )
 
     if not days_off[key]:
-        del days_off[key]
+        days_off.pop(
+            key,
+            None,
+        )
+
+    # Видаляємо історію цього бронювання
+    remove_booking_history(
+        username,
+        d,
+    )
+
+    case["status"] = "completed"
+    case["cancelled_date"] = key
+    case["completed_at"] = now().isoformat()
 
     save_data()
 
     await query.edit_message_text(
         "⚠️ ПРОГУЛ ЗАФІКСОВАНО\n\n"
-        f"Працівник: {username}\n"
-        f"Скасований вихідний: {format_date(d)}"
+        "Ти сам обрав вихідний, "
+        "який буде скасовано.\n\n"
+        f"Скасовано: {format_date(d)}\n\n"
+        "Твій інший вихідний не змінено."
     )
 
-    chat_id = chat_ids.get(username)
-
-    if chat_id:
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    "⚠️ ПРОПУСК ЗМІНИ\n\n"
-                    "Ти пропустив робочу зміну без "
-                    "заздалегідь заброньованого вихідного.\n\n"
-                    "За це було скасовано один із "
-                    "твоїх майбутніх вихідних.\n\n"
-                    f"Скасовано: {format_date(d)}"
-                ),
-            )
-        except Exception as e:
-            logger.error(
-                "Не вдалося повідомити працівника: %s",
-                e,
-            )
-
-
-# ============================================================
-# ГРАФІК
-# ============================================================
-
-def schedule_text(d):
-    off = get_off_users(d)
-    working = [
-        username
-        for username in employees
-        if username not in off
-    ]
-
-    text = (
-        f"📅 ГРАФІК НА {format_date(d)}\n\n"
-        "🏖 ВИХІДНИЙ:\n"
-    )
-
-    if off:
-        text += "\n".join(f"• {u}" for u in off)
-    else:
-        text += "• Ніхто"
-
-    text += "\n\n💼 В РОБОТІ:\n"
-
-    if working:
-        text += "\n".join(f"• {u}" for u in working)
-    else:
-        text += "• Ніхто"
-
-    return text
-
-
-async def schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    remember_chat(update)
-
-    if not is_admin(update):
-        username = username_from_user(update.effective_user)
-
-        if not username or not employee_exists(username):
-            await update.message.reply_text(
-                "❌ Ти не є працівником."
-            )
-            return
-
-    await update.message.reply_text(
-        schedule_text(today() + timedelta(days=1))
-    )
-
-
-async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        await update.message.reply_text(
-            "❌ Ця команда тільки для адміністратора."
+    # Повідомлення адміну
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                "⚠️ ПРОГУЛ ОБРОБЛЕНО\n\n"
+                f"Працівник: {username}\n"
+                f"Скасований вихідний: "
+                f"{format_date(d)}"
+            ),
         )
-        return
-
-    await update.message.reply_text(
-        schedule_text(today())
-    )
+    except Exception as e:
+        logger.exception(
+            "Не вдалося повідомити адміна: %s",
+            e,
+        )
 
 
 # ============================================================
 # ЩОДЕННИЙ ЗВІТ О 22:40
 # ============================================================
 
-async def daily_report(context: ContextTypes.DEFAULT_TYPE):
+async def daily_report(
+    context,
+):
     try:
-        cleanup_old_data()
-
-        d = today() + timedelta(days=1)
+        d = today() + timedelta(
+            days=1
+        )
 
         text = (
             "📢 ЩОДЕННИЙ ЗВІТ\n\n"
@@ -1691,7 +2700,9 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
             "📊 КІЛЬКІСТЬ ВИХІДНИХ:\n"
         )
 
-        for username in sorted(employees):
+        for username in sorted(
+            employees
+        ):
             text += (
                 f"{username} — "
                 f"{employee_off_count(username)}\n"
@@ -1710,40 +2721,200 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================
-# CALLBACK HANDLER
+# ОЧИЩЕННЯ СТАРИХ ЛІЧИЛЬНИКІВ
 # ============================================================
 
-async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Один router для всіх inline-кнопок.
-    Це дозволяє не перехоплювати callback-и кількома
-    Handler-ами та стабільно працювати в одному файлі.
-    """
+def cleanup_old_data():
+    current = today()
+
+    # daily bookings
+    for key in list(
+        daily_bookings.keys()
+    ):
+        try:
+            parts = key.split(
+                "|",
+                1,
+            )
+
+            if len(parts) != 2:
+                daily_bookings.pop(
+                    key,
+                    None,
+                )
+                continue
+
+            d = parse_date(
+                parts[1]
+            )
+
+            if (
+                d is None
+                or d < current - timedelta(days=7)
+            ):
+                daily_bookings.pop(
+                    key,
+                    None,
+                )
+
+        except Exception:
+            daily_bookings.pop(
+                key,
+                None,
+            )
+
+    # Старі заявки
+    for req_id in list(
+        requests.keys()
+    ):
+        req = requests[req_id]
+
+        if req.get("status") != "pending":
+            created = req.get(
+                "created_at"
+            )
+
+            try:
+                created_dt = datetime.fromisoformat(
+                    created
+                )
+
+                if (
+                    now() - created_dt
+                    > timedelta(days=30)
+                ):
+                    requests.pop(
+                        req_id,
+                        None,
+                    )
+            except Exception:
+                pass
+
+    save_data()
+
+
+# ============================================================
+# START
+# ============================================================
+
+async def start(
+    update,
+    context,
+):
+    remember_chat(update)
+
+    if is_admin(update):
+        await update.message.reply_text(
+            "👑 АДМІНІСТРАТОР\n\n"
+
+            "👥 ПРАЦІВНИКИ:\n"
+            "/add @username — додати\n"
+            "/remove @username — видалити\n"
+            "/people — список\n"
+            "/stats — статистика вихідних\n\n"
+
+            "📅 КАЛЕНДАР:\n"
+            "/calendar — календар\n"
+            "/today — графік сьогодні\n"
+            "/schedule — графік завтра\n\n"
+
+            "⚙️ АДМІНСЬКІ ДІЇ:\n"
+            "/adminoff @username ДАТА — додати\n"
+            "/admincancel @username ДАТА — скасувати\n"
+            "/absence @username — зафіксувати прогул\n"
+            "/approve ID — підтвердити заявку\n"
+            "/reject ID — відхилити заявку"
+        )
+        return
+
+    username = username_from_user(
+        update.effective_user
+    )
+
+    if username and employee_exists(username):
+        await update.message.reply_text(
+            f"Привіт, {username}!\n\n"
+
+            "📅 /calendar — календар\n"
+            "🏖 /off ДАТА — забронювати вихідний\n"
+            "❌ /cancel ДАТА — скасувати\n"
+            "📋 /mydays — мої вихідні\n"
+            "📅 /schedule — графік завтра"
+        )
+
+    else:
+        await update.message.reply_text(
+            "Ти ще не доданий "
+            "до списку працівників."
+        )
+
+
+async def help_command(
+    update,
+    context,
+):
+    await start(
+        update,
+        context,
+    )
+
+
+# ============================================================
+# CALLBACK ROUTER
+# ============================================================
+
+async def callback_router(
+    update,
+    context,
+):
     query = update.callback_query
+
     value = query.data or ""
 
-    if value == "noop" or value.startswith("month:") or value.startswith("day:"):
-        await calendar_callback(update, context)
+    if (
+        value == "noop"
+        or value.startswith("month:")
+        or value.startswith("day:")
+    ):
+        await calendar_callback(
+            update,
+            context,
+        )
         return
 
     if value.startswith("book:"):
-        await book_callback(update, context)
+        await book_callback(
+            update,
+            context,
+        )
         return
 
     if value.startswith("cancel:"):
-        await cancel_callback(update, context)
+        await cancel_callback(
+            update,
+            context,
+        )
         return
 
     if value.startswith("approve:"):
-        await approve_callback(update, context)
+        await approve_callback(
+            update,
+            context,
+        )
         return
 
     if value.startswith("reject:"):
-        await reject_callback(update, context)
+        await reject_callback(
+            update,
+            context,
+        )
         return
 
-    if value.startswith("absence:"):
-        await absence_callback(update, context)
+    if value.startswith("absence_select:"):
+        await absence_select_callback(
+            update,
+            context,
+        )
         return
 
     await query.answer()
@@ -1757,7 +2928,8 @@ def main():
     if not TOKEN:
         raise RuntimeError(
             "BOT_TOKEN не заданий.\n"
-            "Додай BOT_TOKEN у Secrets / Environment Variables."
+            "Додай BOT_TOKEN у Secrets / "
+            "Environment Variables."
         )
 
     application = (
@@ -1766,37 +2938,155 @@ def main():
         .build()
     )
 
-    # Основні команди.
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("help", help_command))
+    # --------------------------------------------
+    # Основні
+    # --------------------------------------------
 
-    # Працівники.
-    application.add_handler(CommandHandler("add", add_employee))
-    application.add_handler(CommandHandler("remove", remove_employee))
-    application.add_handler(CommandHandler("people", people))
-    application.add_handler(CommandHandler("stats", stats))
-
-    # Працівник.
-    application.add_handler(CommandHandler("off", off_command))
-    application.add_handler(CommandHandler("cancel", cancel_command))
-    application.add_handler(CommandHandler("mydays", mydays))
-    application.add_handler(CommandHandler("calendar", calendar_command))
-    application.add_handler(CommandHandler("schedule", schedule))
-
-    # Адмін.
-    application.add_handler(CommandHandler("today", today_command))
-    application.add_handler(CommandHandler("adminoff", adminoff))
-    application.add_handler(CommandHandler("admincancel", admincancel))
-    application.add_handler(CommandHandler("approve", approve_command))
-    application.add_handler(CommandHandler("reject", reject_command))
-    application.add_handler(CommandHandler("absence", absence))
-
-    # Усі inline-кнопки.
     application.add_handler(
-        CallbackQueryHandler(callback_router)
+        CommandHandler(
+            "start",
+            start,
+        )
     )
 
-    # Щоденний звіт о 22:40 за Києвом.
+    application.add_handler(
+        CommandHandler(
+            "help",
+            help_command,
+        )
+    )
+
+    # --------------------------------------------
+    # Працівники
+    # --------------------------------------------
+
+    application.add_handler(
+        CommandHandler(
+            "add",
+            add_employee,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "remove",
+            remove_employee,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "people",
+            people,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "stats",
+            stats,
+        )
+    )
+
+    # --------------------------------------------
+    # Працівник
+    # --------------------------------------------
+
+    application.add_handler(
+        CommandHandler(
+            "off",
+            off_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "cancel",
+            cancel_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "mydays",
+            mydays,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "calendar",
+            calendar_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "schedule",
+            schedule,
+        )
+    )
+
+    # --------------------------------------------
+    # Адмін
+    # --------------------------------------------
+
+    application.add_handler(
+        CommandHandler(
+            "today",
+            today_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "adminoff",
+            adminoff,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "admincancel",
+            admincancel,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "approve",
+            approve_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "reject",
+            reject_command,
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "absence",
+            absence,
+        )
+    )
+
+    # --------------------------------------------
+    # Усі inline-кнопки
+    # --------------------------------------------
+
+    application.add_handler(
+        CallbackQueryHandler(
+            callback_router
+        )
+    )
+
+    # --------------------------------------------
+    # Щоденний звіт о 22:40
+    # --------------------------------------------
+
     if application.job_queue:
         application.job_queue.run_daily(
             daily_report,
@@ -1810,12 +3100,20 @@ def main():
     else:
         logger.error(
             "JobQueue недоступний. "
-            "Встанови python-telegram-bot[job-queue]."
+            "Встанови "
+            "python-telegram-bot[job-queue]."
         )
 
-    logger.info("Бот запущено.")
+    print(
+        "Бот запущено..."
+    )
+
     application.run_polling()
 
+
+# ============================================================
+# ЗАПУСК
+# ============================================================
 
 if __name__ == "__main__":
     main()
