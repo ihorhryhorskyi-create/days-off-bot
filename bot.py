@@ -505,11 +505,19 @@ def calendar_keyboard(year, month):
             off = len(get_off_users(d))
             waiting = len(get_pending_users(d))
 
-            if off >= 4:
+            # Кольори календаря:
+            # 🟢 0 заброньованих
+            # 🟡 1 заброньований
+            # 🔵 2 заброньовані
+            # 🔴 3 заброньовані, очікує підтвердження адміна
+            # ⚪ 4/4 місця зайняті
+            if off >= MAX_OFF_PER_DAY:
+                icon = "⚪"
+            elif off >= 3:
                 icon = "🔴"
-            elif off > 0:
-                icon = "🟠"
-            elif waiting > 0:
+            elif off >= 2:
+                icon = "🔵"
+            elif off >= 1:
                 icon = "🟡"
             else:
                 icon = "🟢"
@@ -586,11 +594,11 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "📅 КАЛЕНДАР\n\n"
-        "🟢 — немає вихідних\n"
-        "🟠 — є вихідні\n"
-        "🟡 — є заявки\n"
-        "🔴 — 4/4 місця\n"
-        "⚪ — дата недоступна\n\n"
+        "🟢 — 0 заброньованих\n"
+        "🟡 — 1 заброньований\n"
+        "🔵 — 2 заброньовані\n"
+        "🔴 — 3 заброньовані, очікує підтвердження адміна\n"
+        "⚪ — 4/4 місця зайняті\n\n"
         "Натисни на дату, щоб побачити деталі.",
         reply_markup=calendar_keyboard(
             d.year,
@@ -1046,6 +1054,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def cancel_employee_day(username, d):
     key = date_key(d)
     changed = False
+    was_booked = False
 
     if username in days_off.get(key, []):
         days_off[key].remove(username)
@@ -1054,6 +1063,7 @@ def cancel_employee_day(username, d):
             del days_off[key]
 
         changed = True
+        was_booked = True
 
     if username in pending.get(key, []):
         pending[key].remove(username)
@@ -1062,6 +1072,26 @@ def cancel_employee_day(username, d):
             del pending[key]
 
         changed = True
+
+    # Якщо працівник скасував свій заброньований вихідний,
+    # повертаємо йому одне денне бронювання.
+    # Це дозволяє після скасування знову взяти інший вихідний
+    # у той самий день, якщо ліміт 2/день уже був використаний.
+    if was_booked:
+        booking_key = date_key(today())
+        if booking_key in daily_bookings:
+            current_count = int(
+                daily_bookings[booking_key].get(username, 0)
+            )
+
+            if current_count > 0:
+                daily_bookings[booking_key][username] = current_count - 1
+
+                if daily_bookings[booking_key][username] <= 0:
+                    del daily_bookings[booking_key][username]
+
+                if not daily_bookings[booking_key]:
+                    del daily_bookings[booking_key]
 
     if changed:
         save_data()
