@@ -479,6 +479,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(stats_text())
 
 
+
 # ============================================================
 # КАЛЕНДАР
 # ============================================================
