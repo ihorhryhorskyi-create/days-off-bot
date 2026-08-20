@@ -19,6 +19,9 @@ TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise ValueError("BOT_TOKEN не знайдено")
 
+# ID адміністратора
+ADMIN_ID = 1050723278
+
 
 # Список працівників
 employees = []
