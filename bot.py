@@ -1134,42 +1134,8 @@ def calendar_day_status(
     return "gray"
 
 
-# ============================================================
-# ТЕКСТ КНОПКИ
-# Число ПЕРЕД емодзі — щоб Telegram
-# на телефоні не обрізав дату.
-# ============================================================
 
-def calendar_button_text(
-    d,
-    current_month=True,
-    admin_mode=False,
-):
-    status = calendar_day_status(
-        d,
-        current_month,
-        admin_mode,
-    )
-
-    icons = {
-        "green": "🟢",
-        "yellow": "🟡",
-        "orange": "🟠",
-        "red": "🔴",
-        "gray": "⚪",
-    }
-
-    icon = icons.get(
-        status,
-        "⚪",
-    )
-
-    return (
-        f"{d.day} {icon}"
-    )
-
-
-# ============================================================
+            # ============================================================
 # КАЛЕНДАР
 # ============================================================
 
@@ -1466,112 +1432,6 @@ async def show_day(query, d, username, admin):
     await query.edit_message_text(
         text,
         reply_markup=InlineKeyboardMarkup(keyboard),
-    )
-
-
-    # --------------------------------------------------------
-    # Навігація
-    # --------------------------------------------------------
-
-    previous_month = (
-        date(
-            year,
-            month,
-            1,
-        )
-        - timedelta(days=1)
-    )
-
-    next_month = (
-        date(
-            year,
-            month,
-            calendar.monthrange(
-                year,
-                month,
-            )[1],
-        )
-        + timedelta(days=1)
-    )
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "◀️",
-            callback_data=(
-                f"month:"
-                f"{previous_month.year}:"
-                f"{previous_month.month}"
-            ),
-        ),
-        InlineKeyboardButton(
-            "📍 Поточний",
-            callback_data=(
-                f"month:"
-                f"{current.year}:"
-                f"{current.month}"
-            ),
-        ),
-        InlineKeyboardButton(
-            "▶️",
-            callback_data=(
-                f"month:"
-                f"{next_month.year}:"
-                f"{next_month.month}"
-            ),
-        ),
-    ])
-
-    return InlineKeyboardMarkup(
-        keyboard
-    )
-
-
-# ============================================================
-# КОМАНДА КАЛЕНДАРЯ
-# ============================================================
-
-async def calendar_command(
-    update,
-    context,
-):
-    remember_chat(update)
-
-    username = username_from_user(
-        update.effective_user
-    )
-
-    admin_mode = is_admin(
-        update
-    )
-
-    if (
-        not admin_mode
-        and (
-            not username
-            or not employee_exists(
-                username
-            )
-        )
-    ):
-        await update.message.reply_text(
-            "❌ Ти не є працівником."
-        )
-        return
-
-    current = today()
-
-    await update.message.reply_text(
-        "📅 КАЛЕНДАР ВИХІДНИХ\n\n"
-        "🟢 — 0/4, всі місця вільні\n"
-        "🟡 — 1/4, зайняте 1 місце\n"
-        "🟠 — 2/4, зайнято 2 місця\n"
-        "🔴 — 3/4, зайнято 3 місця\n"
-        "⚪ — недоступна дата / 4/4",
-        reply_markup=calendar_keyboard(
-            current.year,
-            current.month,
-            admin_mode,
-        ),
     )
 
 
