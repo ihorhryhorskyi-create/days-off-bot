@@ -222,6 +222,24 @@ def increment_daily_booking(username):
     )
 
 
+def decrement_daily_booking(username):
+    """Повертає одне бронювання, зроблене працівником сьогодні."""
+    key = date_key(today())
+
+    if key not in daily_bookings:
+        return
+
+    current = int(daily_bookings[key].get(username, 0))
+
+    if current <= 1:
+        daily_bookings[key].pop(username, None)
+    else:
+        daily_bookings[key][username] = current - 1
+
+    if not daily_bookings[key]:
+        daily_bookings.pop(key, None)
+
+
 def is_self_booking_date_allowed(d):
     """
     Працівник самостійно може бронювати:
@@ -465,7 +483,69 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # КАЛЕНДАР
 # ============================================================
 
-def calendar_keyboard(year, month):
+def calendar_day_status(d, admin_mode=False):
+    """
+    Визначає статус дати в календарі.
+
+    ⚪ недоступна:
+      - будь-яка минула дата;
+      - сьогодні;
+      - 1-е число місяця;
+      - останнє число місяця;
+      - для працівника дата не з поточного місяця.
+
+    Для доступних дат:
+      🟢 0/4
+      🟡 1/4
+      🟠 2/4
+      🔴 3/4
+      ⚪ 4/4
+    """
+    current = today()
+
+    # Минулі дати та сьогодні — завжди недоступні.
+    if d <= current:
+        return "gray"
+
+    # Перше та останнє число КОЖНОГО місяця — завжди недоступні.
+    first, last = month_bounds(d)
+    if d == first or d == last:
+        return "gray"
+
+    # Працівник може самостійно бронювати тільки поточний місяць.
+    if not admin_mode and (d.year != current.year or d.month != current.month):
+        return "gray"
+
+    count = len(get_off_users(d))
+
+    if count >= MAX_OFF_PER_DAY:
+        return "gray"
+    if count == 3:
+        return "red"
+    if count == 2:
+        return "orange"
+    if count == 1:
+        return "yellow"
+    return "green"
+
+
+def calendar_button_text(d, admin_mode=False):
+    icons = {
+        "green": "🟢",
+        "yellow": "🟡",
+        "orange": "🟠",
+        "red": "🔴",
+        "gray": "⚪",
+    }
+
+    status = calendar_day_status(d, admin_mode)
+
+    # ВАЖЛИВО: номер дня ПЕРЕД кружечком.
+    # Не використовуємо "...", щоб Telegram не стискав сітку.
+    return f"{d.day} {icons[status]}"
+
+
+def calendar_keyboard(year, month, admin_mode=False):
     current = today()
 
     keyboard = [[
@@ -485,10 +565,7 @@ def calendar_keyboard(year, month):
         InlineKeyboardButton("Нд", callback_data="noop"),
     ])
 
-    for week in calendar.Calendar(
-        firstweekday=0
-    ).monthdayscalendar(year, month):
-
+    for week in calendar.Calendar(firstweekday=0).monthdayscalendar(year, month):
         row = []
 
         for number in week:
@@ -502,58 +579,34 @@ def calendar_keyboard(year, month):
                 continue
 
             d = date(year, month, number)
-            off = len(get_off_users(d))
-            waiting = len(get_pending_users(d))
+            status = calendar_day_status(d, admin_mode)
 
-            if off >= 4:
-                icon = "🔴"
-            elif off > 0:
-                icon = "🟠"
-            elif waiting > 0:
-                icon = "🟡"
-            else:
-                icon = "🟢"
-
-            if (
-                year == current.year
-                and month == current.month
-                and (
-                    d <= current
-                    or d.day == 1
-                    or d == month_bounds(current)[1]
-                )
-            ):
-                icon = "⚪"
+            # Усі дати показуємо нормально: число + кружечок.
+            # Сірі дати залишаються видимими, але неклікабельними.
+            callback_data = (
+                "noop"
+                if status == "gray"
+                else f"day:{year}:{month}:{number}"
+            )
 
             row.append(
                 InlineKeyboardButton(
-                    f"{icon}{number}",
-                    callback_data=(
-                        f"day:{year}:{month}:{number}"
-                    ),
+                    calendar_button_text(d, admin_mode),
+                    callback_data=callback_data,
                 )
             )
 
         keyboard.append(row)
 
-    prev_month = month - 1
-    prev_year = year
-
-    if prev_month == 0:
-        prev_month = 12
-        prev_year -= 1
-
-    next_month = month + 1
-    next_year = year
-
-    if next_month == 13:
-        next_month = 1
-        next_year += 1
+    previous_month = date(year, month, 1) - timedelta(days=1)
+    next_month = date(
+        year, month, calendar.monthrange(year, month)[1]
+    ) + timedelta(days=1)
 
     keyboard.append([
         InlineKeyboardButton(
             "◀️",
-            callback_data=f"month:{prev_year}:{prev_month}",
+            callback_data=f"month:{previous_month.year}:{previous_month.month}",
         ),
         InlineKeyboardButton(
             "📍 Поточний",
@@ -561,7 +614,7 @@ def calendar_keyboard(year, month):
         ),
         InlineKeyboardButton(
             "▶️",
-            callback_data=f"month:{next_year}:{next_month}",
+            callback_data=f"month:{next_month.year}:{next_month.month}",
         ),
     ])
 
@@ -585,16 +638,17 @@ async def calendar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = today()
 
     await update.message.reply_text(
-        "📅 КАЛЕНДАР\n\n"
-        "🟢 — немає вихідних\n"
-        "🟠 — є вихідні\n"
-        "🟡 — є заявки\n"
-        "🔴 — 4/4 місця\n"
-        "⚪ — дата недоступна\n\n"
-        "Натисни на дату, щоб побачити деталі.",
+        "📅 КАЛЕНДАР ВИХІДНИХ\n\n"
+        "🟢 — 0/4\n"
+        "🟡 — 1/4\n"
+        "🟠 — 2/4\n"
+        "🔴 — 3/4\n"
+        "⚪ — 4/4 або дата недоступна\n\n"
+        "⚪ Минулі дати, сьогодні, 1-е та останнє число місяця недоступні.",
         reply_markup=calendar_keyboard(
             d.year,
             d.month,
+            is_admin(update),
         ),
     )
 
@@ -625,6 +679,7 @@ async def calendar_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=calendar_keyboard(
                 int(y),
                 int(m),
+                is_admin_query(query),
             )
         )
         return
@@ -1053,6 +1108,12 @@ def cancel_employee_day(username, d):
         if not days_off[key]:
             del days_off[key]
 
+        # Якщо працівник скасовує свій заброньований вихідний,
+        # повертаємо одне використане сьогодні бронювання.
+        # Завдяки цьому він одразу може вибрати іншу дату.
+        if daily_booking_count(username) > 0:
+            decrement_daily_booking(username)
+
         changed = True
 
     if username in pending.get(key, []):
@@ -1189,6 +1250,13 @@ async def adminoff(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    first, last = month_bounds(d)
+    if d == first or d == last:
+        await update.message.reply_text(
+            "❌ Перше та останнє число місяця забронювати не можна."
+        )
+        return
+
     key = date_key(d)
     off = days_off.setdefault(key, [])
 
@@ -1218,6 +1286,19 @@ async def adminoff(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{username} — {format_date(d)}\n"
         f"Всього: {employee_off_count(username)}"
     )
+
+    chat_id = chat_ids.get(username)
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "🏖 Адміністратор додав тобі вихідний.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.error("Помилка повідомлення працівнику: %s", e)
 
 
 async def admincancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1259,6 +1340,19 @@ async def admincancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "✅ Вихідний скасовано.\n\n"
         f"{username} — {format_date(d)}"
     )
+
+    chat_id = chat_ids.get(username)
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "❌ Адміністратор скасував твій вихідний.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.error("Помилка повідомлення працівнику: %s", e)
 
 
 # ============================================================
@@ -1448,6 +1542,19 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Всього: {employee_off_count(username)}"
     )
 
+    chat_id = chat_ids.get(username)
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "✅ Адміністратор підтвердив твій вихідний.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.error("Помилка повідомлення працівнику: %s", e)
+
 
 async def reject_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -1484,6 +1591,19 @@ async def reject_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "❌ Заявку відхилено.\n\n"
         f"{username} — {format_date(d)}"
     )
+
+    chat_id = chat_ids.get(username)
+    if chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "❌ Адміністратор відхилив твою заявку на вихідний.\n\n"
+                    f"Дата: {format_date(d)}"
+                ),
+            )
+        except Exception as e:
+            logger.error("Помилка повідомлення працівнику: %s", e)
 
 
 # ============================================================
