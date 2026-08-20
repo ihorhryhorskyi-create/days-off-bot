@@ -61,26 +61,28 @@ async def today(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def add_employee(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
-            "Напиши ім'я після команди.\n\n"
+            "Вкажи Telegram username працівника.\n\n"
             "Наприклад:\n"
-            "/add Іван"
+            "/add @ivan123"
         )
         return
 
-    name = " ".join(context.args)
+    username = context.args[0]
 
-    if name in employees:
+    if not username.startswith("@"):
+        username = "@" + username
+
+    if username in employees:
         await update.message.reply_text(
-            f"{name} вже є у списку."
+            f"{username} вже є у списку."
         )
         return
 
-    employees.append(name)
+    employees.append(username)
 
     await update.message.reply_text(
-        f"Працівника {name} додано."
+        f"Працівника {username} додано."
     )
-
 
 async def people(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not employees:
